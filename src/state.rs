@@ -1,0 +1,536 @@
+#![allow(dead_code)]
+use serde::{Deserialize, Serialize};
+use std::path::Path;
+
+use crate::updater::DEFAULT_UPDATE_REPO;
+use crate::win_system::LocalTime;
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct TodoItem {
+    #[serde(alias = "Title", default)]
+    pub title: String,
+    #[serde(alias = "Done", default)]
+    pub done: bool,
+    #[serde(alias = "Daily", default)]
+    pub daily: bool,
+    #[serde(alias = "Day", default)]
+    pub day: Option<String>,
+    #[serde(alias = "Time", default)]
+    pub time: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct UiConfig {
+    #[serde(alias = "Language")]
+    pub language: String,
+    #[serde(alias = "NotchMode")]
+    pub notch_mode: bool,
+    #[serde(alias = "FullscreenAutoHide")]
+    pub fullscreen_auto_hide: bool,
+    #[serde(alias = "Silent")]
+    pub silent: bool,
+    #[serde(alias = "AutoBreak")]
+    pub auto_break: bool,
+    #[serde(alias = "AutoLyrics")]
+    pub auto_lyrics: bool,
+    #[serde(alias = "AutoPeek")]
+    pub auto_peek: bool,
+    #[serde(alias = "AutoStart")]
+    pub auto_start: bool,
+    #[serde(alias = "HudOsd")]
+    pub hud_osd: bool,
+    #[serde(alias = "ShowSysPill")]
+    pub show_sys_pill: bool,
+    #[serde(alias = "Onboarded")]
+    pub onboarded: bool,
+    #[serde(alias = "FocusMinutes")]
+    pub focus_minutes: i32,
+    #[serde(alias = "WaterMinutes")]
+    pub water_minutes: i32,
+    #[serde(alias = "EyeMinutes")]
+    pub eye_minutes: i32,
+    #[serde(alias = "WaterDate")]
+    pub water_date: String,
+    #[serde(alias = "WaterGlasses")]
+    pub water_glasses: i32,
+    #[serde(alias = "City")]
+    pub city: String,
+    #[serde(alias = "PrayerAlert")]
+    pub prayer_alert: bool,
+    #[serde(alias = "UpdateRepo")]
+    pub update_repo: String,
+    #[serde(alias = "SavedPairingKey", default)]
+    pub saved_pairing_key: String,
+    #[serde(alias = "SavedDirectSsid", default)]
+    pub saved_direct_ssid: String,
+    #[serde(alias = "SavedDirectPass", default)]
+    pub saved_direct_pass: String,
+    #[serde(alias = "Todos")]
+    pub todos: Vec<TodoItem>,
+}
+
+impl Default for UiConfig {
+    fn default() -> Self {
+        Self {
+            language: "id".into(),
+            notch_mode: false,
+            fullscreen_auto_hide: true,
+            silent: false,
+            auto_break: true,
+            auto_lyrics: true,
+            auto_peek: false,
+            auto_start: true,
+            hud_osd: true,
+            show_sys_pill: false,
+            onboarded: false,
+            focus_minutes: 25,
+            water_minutes: 0,
+            eye_minutes: 0,
+            water_date: String::new(),
+            water_glasses: 0,
+            city: "jakarta".into(),
+            prayer_alert: false,
+            update_repo: DEFAULT_UPDATE_REPO.into(),
+            saved_pairing_key: String::new(),
+            saved_direct_ssid: String::new(),
+            saved_direct_pass: String::new(),
+            todos: Vec::new(),
+        }
+    }
+}
+
+impl UiConfig {
+    pub fn load(dir: &Path) -> Self {
+        let primary = dir.join("lunare-ui.json");
+        let legacy = dir.join("reyland-ui.json");
+        let src = if primary.exists() { primary } else { legacy };
+        let Ok(raw) = std::fs::read_to_string(&src) else {
+            return Self::default();
+        };
+        let mut cfg: UiConfig = serde_json::from_str(&raw).unwrap_or_default();
+        cfg.normalize();
+        cfg
+    }
+
+    pub fn save(&self, dir: &Path) -> std::io::Result<()> {
+        std::fs::create_dir_all(dir)?;
+        let tmp = dir.join("lunare-ui.next");
+        let data = serde_json::to_vec_pretty(self).unwrap_or_default();
+        std::fs::write(&tmp, data)?;
+        std::fs::rename(tmp, dir.join("lunare-ui.json"))?;
+        Ok(())
+    }
+
+    pub fn normalize(&mut self) {
+        if self.language != "en" && self.language != "id" {
+            self.language = "id".into();
+        }
+        self.focus_minutes = self.focus_minutes.clamp(1, 180);
+        self.water_minutes = self.water_minutes.clamp(0, 1440);
+        self.eye_minutes = self.eye_minutes.clamp(0, 1440);
+        if find_city(&self.city).is_none() {
+            self.city = "jakarta".into();
+        }
+        let repo_trim = self.update_repo.trim();
+        if repo_trim.is_empty() || repo_trim.eq_ignore_ascii_case("fibzzyy/lunare-dynamic-island") {
+            self.update_repo = DEFAULT_UPDATE_REPO.into();
+        }
+        for todo in &mut self.todos {
+            if let Some(d) = &todo.day {
+                if d.len() > 10 && d.contains('T') {
+                    todo.day = Some(d[..10].to_string());
+                } else if d.starts_with("/Date(") {
+                    todo.day = parse_ms_json_date(d);
+                }
+            }
+        }
+    }
+
+    pub fn is_en(&self) -> bool {
+        self.language == "en"
+    }
+
+    pub fn ensure_saved_pairing_key(&mut self, dir: &Path) -> String {
+        if self.saved_pairing_key.trim().len() < 16 {
+            self.saved_pairing_key = uuid::Uuid::new_v4().simple().to_string();
+            let _ = self.save(dir);
+        }
+        self.saved_pairing_key.clone()
+    }
+
+    pub fn ensure_saved_direct_creds(&mut self, dir: &Path) -> (String, String) {
+        let mut changed = false;
+        if self.saved_direct_ssid.trim().is_empty() {
+            let tag = &uuid::Uuid::new_v4().simple().to_string()[..4].to_uppercase();
+            self.saved_direct_ssid = format!("DIRECT-LL-LunaLand-{tag}");
+            changed = true;
+        }
+        if self.saved_direct_pass.trim().len() < 8 {
+            let raw = uuid::Uuid::new_v4().simple().to_string();
+            self.saved_direct_pass = format!("Luna{}", &raw[..6]);
+            changed = true;
+        }
+        if changed {
+            let _ = self.save(dir);
+        }
+        (self.saved_direct_ssid.clone(), self.saved_direct_pass.clone())
+    }
+
+    pub fn reset_saved_pairing(&mut self, dir: &Path) -> String {
+        self.saved_pairing_key = uuid::Uuid::new_v4().simple().to_string();
+        let tag = &uuid::Uuid::new_v4().simple().to_string()[..4].to_uppercase();
+        self.saved_direct_ssid = format!("DIRECT-LL-LunaLand-{tag}");
+        let raw = uuid::Uuid::new_v4().simple().to_string();
+        self.saved_direct_pass = format!("Luna{}", &raw[..6]);
+        let _ = self.save(dir);
+        self.saved_pairing_key.clone()
+    }
+}
+
+fn parse_ms_json_date(raw: &str) -> Option<String> {
+    let inner = raw.strip_prefix("/Date(")?.strip_suffix(")/")?;
+    let ms_str = inner.split(['+', '-']).next()?;
+    let ms: i64 = ms_str.parse().ok()?;
+    let secs = ms.div_euclid(1000) + 7 * 3600;
+    let days = secs.div_euclid(86400);
+    let (y, m, d) = civil_from_days(days);
+    Some(format!("{y:04}-{m:02}-{d:02}"))
+}
+
+pub fn civil_from_days(z: i64) -> (i32, u32, u32) {
+    let z = z + 719468;
+    let era = if z >= 0 { z } else { z - 146096 } / 146097;
+    let doe = (z - era * 146097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = y + if m <= 2 { 1 } else { 0 };
+    (y as i32, m as u32, d as u32)
+}
+
+pub fn days_from_civil(y: i32, m: u32, d: u32) -> i64 {
+    let y = y as i64 - if m <= 2 { 1 } else { 0 };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = (y - era * 400) as u64;
+    let m = m as u64;
+    let d = d as u64;
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146097 + doe as i64 - 719468
+}
+
+pub fn shift_iso_date(iso: &str, delta_days: i64) -> String {
+    let parts: Vec<i32> = iso.split('-').filter_map(|p| p.parse().ok()).collect();
+    if parts.len() != 3 {
+        return iso.to_string();
+    }
+    let days = days_from_civil(parts[0], parts[1] as u32, parts[2] as u32) + delta_days;
+    let (y, m, d) = civil_from_days(days);
+    format!("{y:04}-{m:02}-{d:02}")
+}
+
+pub fn format_display_date(iso: &str, en: bool) -> String {
+    let parts: Vec<i32> = iso.split('-').filter_map(|p| p.parse().ok()).collect();
+    if parts.len() != 3 {
+        return iso.to_string();
+    }
+    let (y, m, d) = (parts[0], parts[1] as usize, parts[2]);
+    let days = days_from_civil(y, m as u32, d as u32);
+    let dow = ((days + 4).rem_euclid(7)) as usize;
+    let days_id = ["Min", "Sen", "Sel", "Rab", "Kam", "Jum", "Sab"];
+    let days_en = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+    let mon_id = ["", "Jan", "Feb", "Mar", "Apr", "Mei", "Jun", "Jul", "Agu", "Sep", "Okt", "Nov", "Des"];
+    let mon_en = ["", "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+    let day_name = if en { days_en[dow] } else { days_id[dow] };
+    let mon_name = if en {
+        mon_en.get(m).copied().unwrap_or("")
+    } else {
+        mon_id.get(m).copied().unwrap_or("")
+    };
+    format!("{day_name}, {d} {mon_name} {y}")
+}
+
+#[derive(Clone, Copy)]
+pub struct CitySpec {
+    pub key: &'static str,
+    pub label: &'static str,
+    pub lat: f64,
+    pub lon: f64,
+    pub tz_hours: f64,
+}
+
+pub const CITIES: &[CitySpec] = &[
+    CitySpec { key: "jakarta", label: "Jakarta", lat: -6.18, lon: 106.83, tz_hours: 7.0 },
+    CitySpec { key: "bandung", label: "Bandung", lat: -6.92, lon: 107.62, tz_hours: 7.0 },
+    CitySpec { key: "yogyakarta", label: "Yogyakarta", lat: -7.80, lon: 110.37, tz_hours: 7.0 },
+    CitySpec { key: "surabaya", label: "Surabaya", lat: -7.26, lon: 112.75, tz_hours: 7.0 },
+    CitySpec { key: "medan", label: "Medan", lat: 3.59, lon: 98.67, tz_hours: 7.0 },
+    CitySpec { key: "makassar", label: "Makassar", lat: -5.15, lon: 119.43, tz_hours: 8.0 },
+    CitySpec { key: "denpasar", label: "Denpasar", lat: -8.65, lon: 115.22, tz_hours: 8.0 },
+    CitySpec { key: "jayapura", label: "Jayapura", lat: -2.53, lon: 140.72, tz_hours: 9.0 },
+];
+
+pub fn find_city(key: &str) -> Option<&'static CitySpec> {
+    CITIES.iter().find(|c| c.key == key)
+}
+
+pub fn next_city(current: &str) -> &'static CitySpec {
+    let idx = CITIES.iter().position(|c| c.key == current).unwrap_or(0);
+    &CITIES[(idx + 1) % CITIES.len()]
+}
+
+#[derive(Clone, Debug)]
+pub struct PrayerSchedule {
+    pub city_label: &'static str,
+    pub slots: [(&'static str, i32); 6],
+    pub next_index: Option<usize>,
+    pub next_diff_min: i32,
+}
+
+pub fn compute_prayer_schedule(city_key: &str, utc: LocalTime, en: bool) -> PrayerSchedule {
+    let city = find_city(city_key).unwrap_or(&CITIES[0]);
+    let utc_total_min = (utc.hour as i32) * 60 + (utc.minute as i32);
+    let city_total_min = utc_total_min + (city.tz_hours as i32) * 60;
+    let day_shift = city_total_min.div_euclid(1440);
+    let now_min = city_total_min.rem_euclid(1440);
+    let day_of_year = ((utc.day_of_year as i32 - 1 + day_shift).rem_euclid(365)) as f64;
+
+    let gamma = 2.0 * std::f64::consts::PI * day_of_year / 365.0;
+    let decl = 0.006918 - 0.399912 * gamma.cos() + 0.070257 * gamma.sin()
+        - 0.006758 * (2.0 * gamma).cos()
+        + 0.000907 * (2.0 * gamma).sin()
+        - 0.002697 * (3.0 * gamma).cos()
+        + 0.00148 * (3.0 * gamma).sin();
+    let eq = 229.18
+        * (0.000075 + 0.001868 * gamma.cos() - 0.032077 * gamma.sin()
+            - 0.014615 * (2.0 * gamma).cos()
+            - 0.040849 * (2.0 * gamma).sin());
+    let rad = std::f64::consts::PI / 180.0;
+    let phi = city.lat * rad;
+    let noon = 720.0 - 4.0 * city.lon - eq + 60.0 * city.tz_hours;
+
+    let offset = |alt: f64| -> f64 {
+        let cos = ((alt * rad).sin() - phi.sin() * decl.sin()) / (phi.cos() * decl.cos());
+        cos.clamp(-1.0, 1.0).acos() * 4.0 / rad
+    };
+    let asr_alt = (1.0 / (1.0 + (phi - decl).abs().tan())).atan() / rad;
+
+    let names = if en {
+        ["Fajr", "Sunrise", "Dhuhr", "Asr", "Maghrib", "Isha"]
+    } else {
+        ["Subuh", "Terbit", "Zuhur", "Asar", "Magrib", "Isya"]
+    };
+    let mins = [
+        (noon - offset(-20.0)).round() as i32,
+        (noon - offset(-0.833)).round() as i32,
+        noon.round() as i32,
+        (noon + offset(asr_alt)).round() as i32,
+        (noon + offset(-0.833)).round() as i32,
+        (noon + offset(-18.0)).round() as i32,
+    ];
+    let mut slots = [("", 0); 6];
+    let mut next_index = None;
+    let mut next_diff_min = 0;
+    for i in 0..6 {
+        let m = mins[i].rem_euclid(1440);
+        slots[i] = (names[i], m);
+        if next_index.is_none() && i != 1 && m >= now_min {
+            next_index = Some(i);
+            next_diff_min = m - now_min;
+        }
+    }
+    PrayerSchedule {
+        city_label: city.label,
+        slots,
+        next_index,
+        next_diff_min,
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct LyricLine {
+    pub seconds: f64,
+    pub text: String,
+}
+
+pub fn parse_lrc(raw: &str) -> Vec<LyricLine> {
+    let mut out = Vec::new();
+    let mut offset_ms = 0.0f64;
+
+    for line in raw.lines() {
+        let mut rest = line.trim();
+        let mut stamps = Vec::new();
+        while let Some(after_open) = rest.strip_prefix('[') {
+            let Some(close) = after_open.find(']') else {
+                break;
+            };
+            let tag = after_open[..close].trim();
+            if let Some(off_str) = tag
+                .strip_prefix("offset:")
+                .or_else(|| tag.strip_prefix("OFFSET:"))
+            {
+                if let Ok(ms) = off_str.trim().parse::<f64>() {
+                    offset_ms = ms;
+                }
+            } else if let Some((min_s, sec_raw)) = tag.split_once(':') {
+                let sec_norm = sec_raw.replace(':', ".");
+                if let (Ok(m), Ok(s)) = (min_s.trim().parse::<f64>(), sec_norm.trim().parse::<f64>()) {
+                    stamps.push(m * 60.0 + s);
+                }
+            }
+            rest = &after_open[close + 1..];
+        }
+        let text = rest.trim();
+        if !stamps.is_empty() {
+            for seconds in stamps {
+                out.push(LyricLine {
+                    seconds,
+                    text: text.to_string(),
+                });
+            }
+        }
+    }
+
+    if offset_ms.abs() > 0.5 {
+        let shift = offset_ms / 1000.0;
+        for item in &mut out {
+            item.seconds = (item.seconds - shift).max(0.0);
+        }
+    }
+
+    out.sort_by(|a, b| a.seconds.total_cmp(&b.seconds));
+    while out.first().is_some_and(|l| l.text.is_empty()) {
+        out.remove(0);
+    }
+    let mut cleaned: Vec<LyricLine> = Vec::with_capacity(out.len());
+    for item in out {
+        if item.text.is_empty() && cleaned.last().is_some_and(|p| p.text.is_empty()) {
+            continue;
+        }
+        cleaned.push(item);
+    }
+    while cleaned.last().is_some_and(|l| l.text.is_empty()) {
+        cleaned.pop();
+    }
+    cleaned
+}
+
+pub fn parse_ics(raw: &str, tz_offset_hours: i32) -> Vec<TodoItem> {
+    let mut unfolded = String::with_capacity(raw.len());
+    for line in raw.replace("\r\n", "\n").replace('\r', "\n").lines() {
+        if line.starts_with(' ') || line.starts_with('\t') {
+            unfolded.push_str(line.trim_start());
+        } else {
+            if !unfolded.is_empty() {
+                unfolded.push('\n');
+            }
+            unfolded.push_str(line);
+        }
+    }
+    let mut items = Vec::new();
+    for block in unfolded.split("BEGIN:VEVENT").skip(1) {
+        let body = block.split("END:VEVENT").next().unwrap_or("");
+        let mut title = String::new();
+        let mut start_val = String::new();
+        for line in body.lines() {
+            let upper = line.to_ascii_uppercase();
+            if upper.starts_with("SUMMARY") {
+                if let Some((_, val)) = line.split_once(':') {
+                    title = val.trim().replace("\\,", ",").replace("\\n", " ");
+                }
+            } else if upper.starts_with("DTSTART") {
+                if let Some((_, val)) = line.split_once(':') {
+                    start_val = val.trim().to_string();
+                }
+            }
+        }
+        if title.is_empty() || start_val.len() < 8 {
+            continue;
+        }
+        let Ok(y) = start_val[0..4].parse::<i32>() else { continue };
+        let Ok(m) = start_val[4..6].parse::<u32>() else { continue };
+        let Ok(d) = start_val[6..8].parse::<u32>() else { continue };
+        let mut days = days_from_civil(y, m, d);
+        let mut time = None;
+        if start_val.len() >= 15 && start_val.as_bytes()[8] == b'T' {
+            if let (Ok(hh), Ok(mm)) = (start_val[9..11].parse::<i32>(), start_val[11..13].parse::<i32>()) {
+                let mut total_min = hh * 60 + mm;
+                if start_val.ends_with('Z') {
+                    total_min += tz_offset_hours * 60;
+                    days += total_min.div_euclid(1440) as i64;
+                    total_min = total_min.rem_euclid(1440);
+                }
+                time = Some(format!("{:02}:{:02}", total_min / 60, total_min % 60));
+            }
+        }
+        let (fy, fm, fd) = civil_from_days(days);
+        items.push(TodoItem {
+            title,
+            done: false,
+            daily: false,
+            day: Some(format!("{fy:04}-{fm:02}-{fd:02}")),
+            time,
+        });
+    }
+    items
+}
+
+pub fn format_bytes(bytes: u64) -> String {
+    let units = ["B", "KB", "MB", "GB", "TB"];
+    let mut val = bytes as f64;
+    let mut u = 0;
+    while val >= 1024.0 && u + 1 < units.len() {
+        val /= 1024.0;
+        u += 1;
+    }
+    if u == 0 {
+        format!("{bytes} B")
+    } else {
+        format!("{val:.1} {}", units[u])
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_lrc_timestamps_sorted() {
+        let lines = parse_lrc("[01:02.50]Second\n[00:10.00][00:20.00]Repeat\n");
+        assert_eq!(lines.len(), 3);
+        assert_eq!(lines[0].text, "Repeat");
+        assert!((lines[0].seconds - 10.0).abs() < 0.01);
+        assert_eq!(lines[2].text, "Second");
+    }
+
+    #[test]
+    fn parses_ics_event_utc_shift() {
+        let ics = "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nSUMMARY:Kuliah\\, Pagi\r\nDTSTART:20261222T013000Z\r\nEND:VEVENT\r\nEND:VCALENDAR";
+        let events = parse_ics(ics, 7);
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].title, "Kuliah, Pagi");
+        assert_eq!(events[0].day.as_deref(), Some("2026-12-22"));
+        assert_eq!(events[0].time.as_deref(), Some("08:30"));
+    }
+
+    #[test]
+    fn prayer_times_jakarta_reasonable() {
+        let utc = LocalTime {
+            year: 2026,
+            month: 6,
+            day: 15,
+            hour: 5,
+            minute: 0,
+            second: 0,
+            day_of_year: 166,
+        };
+        let sched = compute_prayer_schedule("jakarta", utc, false);
+        assert_eq!(sched.city_label, "Jakarta");
+        assert!((240..=305).contains(&sched.slots[0].1));
+        assert!((1045..=1105).contains(&sched.slots[4].1));
+    }
+}

@@ -1,0 +1,9 @@
+/target
+/docs/carousel/
+/docs/luna-land-coming-soon.png
+/docs/luna-land-ig-post.png
+**/*.rs.bk
+*.old
+*.log
+.DS_Store
+Thumbs.db
