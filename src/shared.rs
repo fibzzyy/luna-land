@@ -287,12 +287,25 @@ pub fn delete_note_by_id(app: &App, id: Uuid) -> bool {
     let mut lib = app.library.lock().unwrap();
     let before = lib.notes.len();
     lib.notes.retain(|n| n.id != id);
-    lib.notes.len() != before
+    let removed = lib.notes.len() != before;
+    if removed {
+        let _ = persist_notes(&app.directory, &lib.notes);
+    }
+    removed
 }
 
 pub fn clear_all_notes(app: &App) {
     let mut lib = app.library.lock().unwrap();
     lib.notes.clear();
+    let _ = persist_notes(&app.directory, &lib.notes);
+}
+
+pub fn persist_notes(directory: &Path, notes: &[Note]) -> std::io::Result<()> {
+    let tmp = directory.join("notes.next");
+    let data = serde_json::to_vec(notes).unwrap_or_default();
+    std::fs::write(&tmp, data)?;
+    std::fs::rename(tmp, directory.join("notes.json"))?;
+    Ok(())
 }
 
 pub fn persist_library(directory: &Path, files: &[Entry]) -> std::io::Result<()> {
@@ -301,6 +314,51 @@ pub fn persist_library(directory: &Path, files: &[Entry]) -> std::io::Result<()>
     std::fs::write(&tmp, data)?;
     std::fs::rename(tmp, directory.join("library.json"))?;
     Ok(())
+}
+
+fn sanitize_stash_filename(name: &str) -> String {
+    let trimmed = name.trim();
+    let mut out = String::with_capacity(trimmed.len().min(180));
+    for ch in trimmed.chars().take(180) {
+        if matches!(ch, '\\' | '/' | ':' | '*' | '?' | '"' | '<' | '>' | '|') || ch.is_control() {
+            out.push('_');
+        } else {
+            out.push(ch);
+        }
+    }
+    let clean = out.trim_matches([' ', '.']);
+    if clean.is_empty() {
+        "file.bin".to_string()
+    } else {
+        clean.to_string()
+    }
+}
+
+pub fn materialize_named_file(directory: &Path, id: &str, name: &str) -> std::io::Result<PathBuf> {
+    let src = directory.join("files").join(id);
+    if !src.is_file() {
+        return Err(std::io::Error::new(std::io::ErrorKind::NotFound, "Stored file missing"));
+    }
+    let stash_dir = directory.join("stash").join(id);
+    std::fs::create_dir_all(&stash_dir)?;
+    let dst = stash_dir.join(sanitize_stash_filename(name));
+    if dst.is_file() {
+        let same_len = std::fs::metadata(&src).ok().map(|m| m.len())
+            == std::fs::metadata(&dst).ok().map(|m| m.len());
+        if same_len {
+            return Ok(dst);
+        }
+        let _ = std::fs::remove_file(&dst);
+    }
+    if std::fs::hard_link(&src, &dst).is_err() {
+        std::fs::copy(&src, &dst)?;
+    }
+    Ok(dst)
+}
+
+pub fn remove_stored_file(directory: &Path, id: &str) {
+    let _ = std::fs::remove_file(directory.join("files").join(id));
+    let _ = std::fs::remove_dir_all(directory.join("stash").join(id));
 }
 
 pub fn add_local_file(app: &App, src_path: &Path, auto_share: bool) -> Result<Entry, String> {
@@ -348,5 +406,20 @@ mod tests {
         assert_eq!(ordered[0], Ipv4Addr::new(192, 168, 0, 106));
         assert!(!ordered.contains(&Ipv4Addr::new(169, 254, 57, 149)));
         assert!(!ordered.contains(&Ipv4Addr::new(192, 168, 137, 1)));
+    }
+
+    #[test]
+    fn materialize_named_file_creates_named_copy_and_cleans_up() {
+        let dir = std::env::temp_dir().join(format!("lunaland_stash_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(dir.join("files")).unwrap();
+        let id = Uuid::new_v4().to_string();
+        std::fs::write(dir.join("files").join(&id), b"hello-luna-stash").unwrap();
+        let path = materialize_named_file(&dir, &id, "Report:Final?.txt").unwrap();
+        assert_eq!(path.file_name().unwrap().to_string_lossy(), "Report_Final_.txt");
+        assert_eq!(std::fs::read(&path).unwrap(), b"hello-luna-stash");
+        remove_stored_file(&dir, &id);
+        assert!(!path.exists());
+        assert!(!dir.join("files").join(&id).exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

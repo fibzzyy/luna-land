@@ -73,6 +73,8 @@ pub enum Action {
     CopyPairLink,
     SetTransferSub(u8),
     PickFiles,
+    OpenFile(String, String),
+    CopyFile(String, String),
     ShareFile(String),
     SaveFile(String, String),
     DeleteFile(String, String),
@@ -2519,9 +2521,9 @@ impl IslandRenderer {
         if vm.transfer_sub == 0 {
             if vm.files.is_empty() {
                 let empty = if en {
-                    "Drop files onto the Island or pick below."
+                    "Drop files onto the Island or click + Save File."
                 } else {
-                    "Seret file ke Island atau pilih di bawah."
+                    "Seret file ke Island atau klik + Simpan File."
                 };
                 self.draw_text_tracked(pm, s, empty, rx + 2.0, list_y + 24.0, rw - 4.0, 11.5, FontWeight::Regular, 0.0, C_MUTED, Align::Left);
             } else {
@@ -2533,44 +2535,57 @@ impl IslandRenderer {
                     if i > 0 {
                         self.fill_rect(pm, s, rx + 2.0, ry, rw - 4.0, 1.0, C_HAIRLINE);
                     }
-                    self.draw_text_tracked(pm, s, &f.name, rx + 2.0, ry + 12.0, rw - 86.0, 12.0, FontWeight::Medium, 0.0, C_PURE_WHITE, Align::Left);
+                    let has_send_slot = paired || f.shared;
+                    let actions_w = if has_send_slot { 106.0 } else { 82.0 };
+                    let open_w = (rw - actions_w).max(60.0);
+                    let row_hov = hit_check(self.local_hover, rx, ry + 2.0, open_w, row_h - 4.0);
+                    if row_hov {
+                        self.fill_rounded(pm, s, rx - 2.0, ry + 2.0, open_w + 2.0, row_h - 4.0, 8.0, (255, 255, 255, 14));
+                    }
+                    self.draw_text_tracked(pm, s, &f.name, rx + 2.0, ry + 12.0, open_w - 6.0, 12.0, FontWeight::Medium, 0.0, C_PURE_WHITE, Align::Left);
                     let tag = if f.shared {
                         if en { "Shared" } else { "Dibagikan" }
                     } else if f.incoming {
                         if en { "From Phone" } else { "Dari HP" }
                     } else if en {
-                        "Local"
+                        "Saved"
                     } else {
-                        "Lokal"
+                        "Tersimpan"
                     };
                     let meta = format!("{} · {tag}", format_bytes(f.bytes));
-                    self.draw_text_tracked(pm, s, &meta, rx + 2.0, ry + 27.0, rw - 86.0, 10.4, FontWeight::Regular, 0.0, C_MUTED, Align::Left);
+                    self.draw_text_tracked(pm, s, &meta, rx + 2.0, ry + 27.0, open_w - 6.0, 10.4, FontWeight::Regular, 0.0, C_MUTED, Align::Left);
+                    hits.push(HitTarget {
+                        x: rx,
+                        y: ry + 2.0,
+                        w: open_w,
+                        h: row_h - 4.0,
+                        action: Action::OpenFile(f.id.clone(), f.name.clone()),
+                    });
 
                     if paired && !f.shared {
-                        self.draw_ghost_icon_btn(pm, s, rx + rw - 78.0, ry + 6.0, 24.0, "send", 11.5, false, Some(C_SECONDARY), Action::ShareFile(f.id.clone()), hits);
+                        self.draw_ghost_icon_btn(pm, s, rx + rw - 102.0, ry + 6.0, 24.0, "send", 11.0, false, Some(C_SECONDARY), Action::ShareFile(f.id.clone()), hits);
                     } else if f.shared {
-                        self.draw_icon(pm, s, "check", rx + rw - 66.0, ry + 18.0, 11.0, C_PURE_WHITE);
+                        self.draw_icon(pm, s, "check", rx + rw - 90.0, ry + 18.0, 10.5, C_PURE_WHITE);
                     }
-                    self.draw_ghost_icon_btn(pm, s, rx + rw - 50.0, ry + 6.0, 24.0, "save", 11.5, false, Some(C_SECONDARY), Action::SaveFile(f.id.clone(), f.name.clone()), hits);
-                    self.draw_ghost_icon_btn(pm, s, rx + rw - 24.0, ry + 6.0, 24.0, "trash", 11.5, false, Some(C_MUTED), Action::DeleteFile(f.id.clone(), f.name.clone()), hits);
+                    self.draw_ghost_icon_btn(pm, s, rx + rw - 76.0, ry + 6.0, 24.0, "copy", 11.0, false, Some(C_SECONDARY), Action::CopyFile(f.id.clone(), f.name.clone()), hits);
+                    self.draw_ghost_icon_btn(pm, s, rx + rw - 50.0, ry + 6.0, 24.0, "save", 11.0, false, Some(C_SECONDARY), Action::SaveFile(f.id.clone(), f.name.clone()), hits);
+                    self.draw_ghost_icon_btn(pm, s, rx + rw - 24.0, ry + 6.0, 24.0, "trash", 11.0, false, Some(C_MUTED), Action::DeleteFile(f.id.clone(), f.name.clone()), hits);
                 }
             }
             let by = y + h - 30.0;
-            let hint = if paired {
-                if en { "Auto-shares with phone" } else { "Otomatis dikirim ke HP" }
-            } else if en {
-                "Drop files or connect AI Agent"
+            let hint = if en {
+                "Click to open / copy"
             } else {
-                "Seret file atau sambungkan AI Agent"
+                "Klik buka / salin"
             };
-            self.draw_text_tracked(pm, s, hint, rx + 2.0, by + 14.0, rw - 168.0, 10.4, FontWeight::Regular, 0.0, C_MUTED, Align::Left);
+            self.draw_text_tracked(pm, s, hint, rx + 2.0, by + 14.0, rw - 178.0, 10.2, FontWeight::Regular, 0.0, C_MUTED, Align::Left);
             self.draw_pill_btn(
                 pm,
                 s,
                 vm,
-                rx + rw - 160.0,
+                rx + rw - 170.0,
                 by,
-                68.0,
+                64.0,
                 26.0,
                 "AI MCP",
                 false,
@@ -2582,11 +2597,11 @@ impl IslandRenderer {
                 pm,
                 s,
                 vm,
-                rx + rw - 86.0,
+                rx + rw - 100.0,
                 by,
-                86.0,
+                100.0,
                 26.0,
-                if en { "Pick Files" } else { "Pilih File" },
+                if en { "+ Save File" } else { "+ Simpan File" },
                 false,
                 false,
                 Action::PickFiles,
@@ -2595,9 +2610,9 @@ impl IslandRenderer {
         } else {
             if vm.notes.is_empty() {
                 let empty = if en {
-                    "Send quick text between PC and phone."
+                    "Save quick notes or send text to your phone."
                 } else {
-                    "Kirim teks cepat antara laptop dan HP."
+                    "Simpan catatan cepat atau kirim teks ke HP."
                 };
                 self.draw_text_tracked(pm, s, empty, rx + 2.0, list_y + 22.0, rw - 4.0, 11.5, FontWeight::Regular, 0.0, C_MUTED, Align::Left);
             } else {
@@ -2629,7 +2644,13 @@ impl IslandRenderer {
                 rw - 68.0,
                 26.0,
                 &vm.note_draft,
-                if en { "Message for phone…" } else { "Pesan untuk HP…" },
+                if paired {
+                    if en { "Message for phone…" } else { "Pesan untuk HP…" }
+                } else if en {
+                    "Write a quick note…"
+                } else {
+                    "Tulis catatan cepat…"
+                },
                 TextFieldId::TransferNote,
                 Action::FocusNoteField,
                 hits,
@@ -2642,8 +2663,14 @@ impl IslandRenderer {
                 by,
                 62.0,
                 26.0,
-                if en { "Send" } else { "Kirim" },
-                paired,
+                if paired {
+                    if en { "Send" } else { "Kirim" }
+                } else if en {
+                    "Save"
+                } else {
+                    "Simpan"
+                },
+                true,
                 false,
                 Action::SendNote,
                 hits,

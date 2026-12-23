@@ -8,14 +8,17 @@ use tiny_skia::{
     Color, FillRule, LineCap, LineJoin, Paint, Path, PathBuilder, Pixmap, Rect, Stroke, Transform,
 };
 
-use crate::shared::{Note, Shared, add_local_file, persist_library};
+use crate::shared::{
+    Note, Shared, add_local_file, materialize_named_file, persist_library, persist_notes,
+    remove_stored_file,
+};
 use crate::state::{UiConfig, format_bytes};
 use crate::updater::{
     APP_VERSION, UpdateCheckResult, check_latest_release, download_and_install_update,
 };
 use crate::win_system::{
-    MemoryMetrics, clipboard_get_text, clipboard_set_text, memory_metrics, pick_open_files,
-    pick_save_file, set_autostart_enabled, shell_open, trim_working_set,
+    MemoryMetrics, clipboard_get_text, clipboard_set_files, clipboard_set_text, memory_metrics,
+    pick_open_files, pick_save_file, set_autostart_enabled, shell_open, trim_working_set,
 };
 use crate::win_wifidirect::DirectApInfo;
 
@@ -81,6 +84,8 @@ enum AppAction {
     CopyLinkOrPass,
     SetTransferPane(u8),
     PickFiles,
+    OpenFile(String, String),
+    CopyFile(String, String),
     ShareFile(String),
     SaveFile(String, String),
     DeleteFile(String),
@@ -821,11 +826,11 @@ impl AppRenderer {
                 pm,
                 s,
                 vm,
-                rx_in + rw_in - 88.0,
+                rx_in + rw_in - 96.0,
                 by + pad,
-                88.0,
+                96.0,
                 30.0,
-                if en { "+ Add File" } else { "+ Pilih File" },
+                if en { "+ Save File" } else { "+ Simpan File" },
                 false,
                 AppAction::PickFiles,
                 hits,
@@ -838,7 +843,7 @@ impl AppRenderer {
                 self.draw_text(
                     pm,
                     s,
-                    if en { "No files staged yet" } else { "Belum ada file di rak" },
+                    if en { "No files saved yet" } else { "Belum ada file tersimpan" },
                     rx_in + 16.0,
                     list_y + 62.0,
                     rw_in - 32.0,
@@ -850,7 +855,7 @@ impl AppRenderer {
                 self.draw_text(
                     pm,
                     s,
-                    if en { "Drop files onto this window or click + Add File." } else { "Tarik file ke jendela ini atau klik + Pilih File." },
+                    if en { "Drop files here or click + Save File to keep them ready." } else { "Tarik file ke sini atau klik + Simpan File agar selalu siap pakai." },
                     rx_in + 16.0,
                     list_y + 84.0,
                     rw_in - 32.0,
@@ -868,13 +873,18 @@ impl AppRenderer {
                     if i > 0 {
                         self.fill_rect(pm, s, rx_in + 44.0, ry, rw_in - 44.0, 1.0, C_DIVIDER);
                     }
+                    let has_share = paired && !*shared;
+                    let actions_w = if has_share { 206.0 } else { 154.0 };
+                    let text_w = (rw_in - 44.0 - actions_w - 8.0).max(60.0);
+                    let open_w = 44.0 + text_w;
+                    if vm.hover.is_some_and(|(hx, hy)| {
+                        hx >= rx_in && hx <= rx_in + open_w && hy >= ry + 4.0 && hy <= ry + row_h - 4.0
+                    }) {
+                        self.fill_rounded(pm, s, rx_in - 4.0, ry + 4.0, open_w + 6.0, row_h - 8.0, 8.0, C_SUBTLE);
+                    }
                     self.fill_rounded(pm, s, rx_in, ry + 10.0, 34.0, 34.0, 8.0, C_SUBTLE);
                     let ext = file_ext_chip(name);
                     self.draw_text(pm, s, &ext, rx_in, ry + 27.0, 34.0, 9.2, true, C_INK, Align::Center);
-
-                    let has_share = paired && !*shared;
-                    let actions_w = if has_share { 156.0 } else { 104.0 };
-                    let text_w = (rw_in - 44.0 - actions_w - 8.0).max(60.0);
 
                     self.draw_text(pm, s, name, rx_in + 44.0, ry + 19.0, text_w, 12.4, true, C_INK, Align::Left);
                     let tag = if *shared {
@@ -882,17 +892,26 @@ impl AppRenderer {
                     } else if *incoming {
                         if en { "From Phone" } else { "Dari HP" }
                     } else if en {
-                        "Local"
+                        "Saved"
                     } else {
-                        "Lokal"
+                        "Tersimpan"
                     };
                     self.draw_text(pm, s, &format!("{} · {tag}", format_bytes(*bytes)), rx_in + 44.0, ry + 36.0, text_w, 10.8, false, C_FAINT, Align::Left);
+                    hits.push(Hit {
+                        x: rx_in,
+                        y: ry + 4.0,
+                        w: open_w,
+                        h: row_h - 8.0,
+                        action: AppAction::OpenFile(id.clone(), name.clone()),
+                    });
 
                     let mut bx = rx_in + rw_in;
                     bx -= 46.0;
                     self.draw_chip_btn(pm, s, vm, bx, ry + 14.0, 46.0, 26.0, if en { "Del" } else { "Hapus" }, true, AppAction::DeleteFile(id.clone()), hits);
-                    bx -= 56.0;
-                    self.draw_chip_btn(pm, s, vm, bx, ry + 14.0, 52.0, 26.0, if en { "Save" } else { "Simpan" }, false, AppAction::SaveFile(id.clone(), name.clone()), hits);
+                    bx -= 54.0;
+                    self.draw_chip_btn(pm, s, vm, bx, ry + 14.0, 50.0, 26.0, if en { "Save" } else { "Simpan" }, false, AppAction::SaveFile(id.clone(), name.clone()), hits);
+                    bx -= 50.0;
+                    self.draw_chip_btn(pm, s, vm, bx, ry + 14.0, 46.0, 26.0, if en { "Copy" } else { "Salin" }, false, AppAction::CopyFile(id.clone(), name.clone()), hits);
                     if has_share {
                         bx -= 52.0;
                         self.draw_chip_btn(pm, s, vm, bx, ry + 14.0, 48.0, 26.0, if en { "Share" } else { "Kirim" }, false, AppAction::ShareFile(id.clone()), hits);
@@ -903,7 +922,7 @@ impl AppRenderer {
             self.draw_text(
                 pm,
                 s,
-                if en { "Tip: drag & drop files anywhere onto this window." } else { "Tip: tarik file langsung ke jendela ini untuk mengirim." },
+                if en { "Click a file to open, or Copy then press Ctrl+V in any app." } else { "Klik file untuk membuka, atau klik Salin lalu Ctrl+V di aplikasi lain." },
                 rx_in,
                 by + bh - 20.0,
                 rw_in,
@@ -2160,6 +2179,26 @@ mod host {
                         self.toast(if en { format!("{count} file(s) added.") } else { format!("{count} file ditambahkan.") });
                     }
                 }
+                AppAction::OpenFile(id, name) => {
+                    match materialize_named_file(&self.app.directory, &id, &name) {
+                        Ok(path) => {
+                            if !shell_open(&path.to_string_lossy()) {
+                                self.toast(if en { "Unable to open file." } else { "Gagal membuka file." });
+                            }
+                        }
+                        Err(_) => self.toast(if en { "File not found." } else { "File tidak ditemukan." }),
+                    }
+                }
+                AppAction::CopyFile(id, name) => {
+                    match materialize_named_file(&self.app.directory, &id, &name) {
+                        Ok(path) => {
+                            if clipboard_set_files(&[path]) {
+                                self.toast(if en { "File copied — press Ctrl+V to paste." } else { "File disalin — tekan Ctrl+V untuk tempel." });
+                            }
+                        }
+                        Err(_) => self.toast(if en { "File not found." } else { "File tidak ditemukan." }),
+                    }
+                }
                 AppAction::ShareFile(id) => {
                     {
                         let mut lib = self.app.library.lock().unwrap();
@@ -2185,7 +2224,7 @@ mod host {
                         let mut lib = self.app.library.lock().unwrap();
                         lib.files.retain(|f| f.id.to_string() != id);
                         let _ = persist_library(&self.app.directory, &lib.files);
-                        let _ = std::fs::remove_file(self.app.directory.join("files").join(&id));
+                        remove_stored_file(&self.app.directory, &id);
                     }
                     self.sync_state();
                 }
@@ -2195,14 +2234,11 @@ mod host {
                 AppAction::SendNote => {
                     let txt = self.vm.note_draft.trim().to_string();
                     if txt.is_empty() { return; }
-                    if self.vm.pairing_key.is_none() {
-                        self.toast(if en { "Connect phone first to send text." } else { "Sambungkan HP dulu untuk kirim teks." });
-                        return;
-                    }
                     {
                         let mut lib = self.app.library.lock().unwrap();
                         if lib.notes.len() >= 30 { lib.notes.remove(0); }
                         lib.notes.push(Note::new(false, txt));
+                        let _ = persist_notes(&self.app.directory, &lib.notes);
                     }
                     self.vm.note_draft.clear();
                     self.sync_state();

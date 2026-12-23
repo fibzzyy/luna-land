@@ -71,7 +71,10 @@ mod imp {
         ShelfFileView, ShelfNoteView, Tab, TextFieldId, ToastState, UpdateBannerState,
         UpdateStatus, decode_album_cover,
     };
-    use crate::shared::{Note, Shared, add_local_file, persist_library};
+    use crate::shared::{
+        Note, Shared, add_local_file, materialize_named_file, persist_library, persist_notes,
+        remove_stored_file,
+    };
     use crate::state::{UiConfig, parse_lrc};
     use crate::updater::{
         UpdateCheckResult, check_latest_release, download_and_install_update,
@@ -79,11 +82,12 @@ mod imp {
     use crate::win_audio;
     use crate::win_media::{MediaSnapshot, request_media_poll};
     use crate::win_system::{
-        CpuSampler, battery_status, capture_fullscreen_png, clipboard_get_text, clipboard_set_text,
-        extract_otp, is_autostart_enabled, is_fullscreen_app_active, is_top_edge_covered,
-        local_time, lock_workstation, memory_metrics, pick_open_files, pick_save_file, ping_host,
-        restart_system, sample_system_stats, send_snip_hotkey, send_vk, set_autostart_enabled,
-        shell_open, shutdown_system, sleep_system, suppress_legacy_osd_window, suppress_osd_hwnd,
+        CpuSampler, battery_status, capture_fullscreen_png, clipboard_get_text,
+        clipboard_set_files, clipboard_set_text, extract_otp, is_autostart_enabled,
+        is_fullscreen_app_active, is_top_edge_covered, local_time, lock_workstation,
+        memory_metrics, pick_open_files, pick_save_file, ping_host, restart_system,
+        sample_system_stats, send_snip_hotkey, send_vk, set_autostart_enabled, shell_open,
+        shutdown_system, sleep_system, suppress_legacy_osd_window, suppress_osd_hwnd,
         trim_working_set, wide,
     };
 
@@ -2120,6 +2124,39 @@ mod imp {
                         });
                     }
                 }
+                Action::OpenFile(id, name) => {
+                    match materialize_named_file(&self.app.directory, &id, &name) {
+                        Ok(path) => {
+                            let s = path.to_string_lossy().into_owned();
+                            if !shell_open(&s) {
+                                self.show_notice(if en { "Unable to open file." } else { "Gagal membuka file." });
+                            }
+                        }
+                        Err(_) => {
+                            self.show_notice(if en { "File not found." } else { "File tidak ditemukan." });
+                        }
+                    }
+                    return;
+                }
+                Action::CopyFile(id, name) => {
+                    match materialize_named_file(&self.app.directory, &id, &name) {
+                        Ok(path) => {
+                            if clipboard_set_files(&[path]) {
+                                self.show_notice(if en {
+                                    "File copied — press Ctrl+V to paste."
+                                } else {
+                                    "File disalin — tekan Ctrl+V untuk tempel."
+                                });
+                            } else {
+                                self.show_notice(if en { "Clipboard unavailable." } else { "Clipboard tidak tersedia." });
+                            }
+                        }
+                        Err(_) => {
+                            self.show_notice(if en { "File not found." } else { "File tidak ditemukan." });
+                        }
+                    }
+                    return;
+                }
                 Action::ShareFile(id) => {
                     {
                         let mut lib = self.app.library.lock().unwrap();
@@ -2154,7 +2191,7 @@ mod imp {
                         let mut lib = self.app.library.lock().unwrap();
                         lib.files.retain(|f| f.id.to_string() != id);
                         let _ = persist_library(&self.app.directory, &lib.files);
-                        let _ = std::fs::remove_file(self.app.directory.join("files").join(&id));
+                        remove_stored_file(&self.app.directory, &id);
                     }
                     self.sync_library_from_shared(false);
                 }
@@ -2164,7 +2201,7 @@ mod imp {
                 }
                 Action::SendNote => {
                     let msg = self.vm.note_draft.trim().to_string();
-                    if msg.is_empty() || self.vm.pairing_key.is_none() {
+                    if msg.is_empty() {
                         return;
                     }
                     {
@@ -2173,6 +2210,7 @@ mod imp {
                             lib.notes.remove(0);
                         }
                         lib.notes.push(Note::new(false, msg));
+                        let _ = persist_notes(&self.app.directory, &lib.notes);
                     }
                     self.vm.note_draft.clear();
                     self.sync_library_from_shared(false);

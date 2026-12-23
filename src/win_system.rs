@@ -136,6 +136,16 @@ mod imp {
 
     const CF_DIB: u32 = 8;
     const CF_UNICODETEXT: u32 = 13;
+    const CF_HDROP: u32 = 15;
+
+    #[repr(C)]
+    struct DropFilesHeader {
+        p_files: u32,
+        pt_x: i32,
+        pt_y: i32,
+        f_nc: i32,
+        f_wide: i32,
+    }
 
     pub fn wide(s: &str) -> Vec<u16> {
         s.encode_utf16().chain([0]).collect()
@@ -594,6 +604,68 @@ mod imp {
             std::ptr::copy_nonoverlapping(w.as_ptr(), ptr, w.len());
             GlobalUnlock(hmem);
             let ok = !SetClipboardData(CF_UNICODETEXT, hmem).is_null();
+            if !ok {
+                GlobalFree(hmem);
+            }
+            CloseClipboard();
+            ok
+        }
+    }
+
+    pub fn clipboard_set_files(paths: &[PathBuf]) -> bool {
+        if paths.is_empty() {
+            return false;
+        }
+        let mut units: Vec<u16> = Vec::new();
+        for p in paths {
+            let s = p.to_string_lossy();
+            if s.is_empty() {
+                continue;
+            }
+            units.extend(s.encode_utf16());
+            units.push(0);
+        }
+        if units.is_empty() {
+            return false;
+        }
+        units.push(0);
+        let hdr_sz = std::mem::size_of::<DropFilesHeader>();
+        let total_bytes = hdr_sz + units.len() * 2;
+        let hdr = DropFilesHeader {
+            p_files: hdr_sz as u32,
+            pt_x: 0,
+            pt_y: 0,
+            f_nc: 0,
+            f_wide: 1,
+        };
+        unsafe {
+            if OpenClipboard(std::ptr::null_mut()) == 0 {
+                return false;
+            }
+            EmptyClipboard();
+            let hmem = GlobalAlloc(GMEM_MOVEABLE, total_bytes);
+            if hmem.is_null() {
+                CloseClipboard();
+                return false;
+            }
+            let ptr = GlobalLock(hmem) as *mut u8;
+            if ptr.is_null() {
+                GlobalFree(hmem);
+                CloseClipboard();
+                return false;
+            }
+            std::ptr::copy_nonoverlapping(
+                &hdr as *const DropFilesHeader as *const u8,
+                ptr,
+                hdr_sz,
+            );
+            std::ptr::copy_nonoverlapping(
+                units.as_ptr() as *const u8,
+                ptr.add(hdr_sz),
+                units.len() * 2,
+            );
+            GlobalUnlock(hmem);
+            let ok = !SetClipboardData(CF_HDROP, hmem).is_null();
             if !ok {
                 GlobalFree(hmem);
             }
@@ -1075,8 +1147,8 @@ mod imp {
 
 #[cfg(windows)]
 pub use imp::{
-    battery_status, capture_fullscreen_png, clipboard_get_text, clipboard_set_text,
-    is_autostart_enabled, is_fullscreen_app_active, is_public_firewall_allowed,
+    battery_status, capture_fullscreen_png, clipboard_get_text, clipboard_set_files,
+    clipboard_set_text, is_autostart_enabled, is_fullscreen_app_active, is_public_firewall_allowed,
     is_top_edge_covered, local_time, lock_workstation, memory_metrics, pick_open_files,
     pick_save_file, ping_host, rasterize_system_glyph, request_public_firewall_allow,
     restart_system, sample_system_stats, send_snip_hotkey, send_vk, set_autostart_enabled,
@@ -1096,6 +1168,10 @@ pub fn battery_status() -> (Option<u8>, bool) {
 }
 #[cfg(not(windows))]
 pub fn shell_open(_target: &str) -> bool {
+    false
+}
+#[cfg(not(windows))]
+pub fn clipboard_set_files(_paths: &[std::path::PathBuf]) -> bool {
     false
 }
 #[cfg(not(windows))]

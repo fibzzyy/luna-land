@@ -134,12 +134,17 @@ fn load_app(directory: PathBuf) -> Result<Shared, Box<dyn Error>> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
         Err(error) => return Err(error.into()),
     };
+    let notes: Vec<Note> = match std::fs::read(directory.join("notes.json")) {
+        Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_default(),
+        Err(_) => Vec::new(),
+    };
     let (addresses, preferred) = detect_networks();
     let ui_config = UiConfig::load(&directory);
     Ok(Arc::new(App {
         directory,
         library: Mutex::new(Library {
             files,
+            notes,
             ..Library::default()
         }),
         config: Mutex::new(ui_config),
