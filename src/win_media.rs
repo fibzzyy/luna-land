@@ -1,6 +1,7 @@
 use serde::Serialize;
+use std::time::Instant;
 
-#[derive(Clone, Debug, Default, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 pub struct MediaSnapshot {
     pub available: bool,
     pub title: String,
@@ -9,6 +10,7 @@ pub struct MediaSnapshot {
     pub position: f64,
     pub duration: f64,
     pub playing: bool,
+    pub playback_rate: f64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub thumbnail: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -17,12 +19,35 @@ pub struct MediaSnapshot {
     pub thumbnail_raw: Option<Vec<u8>>,
     #[serde(skip)]
     pub thumb_sig: u64,
+    #[serde(skip)]
+    pub sampled_at: Instant,
+}
+
+impl Default for MediaSnapshot {
+    fn default() -> Self {
+        Self {
+            available: false,
+            title: String::new(),
+            artist: String::new(),
+            app: String::new(),
+            position: 0.0,
+            duration: 0.0,
+            playing: false,
+            playback_rate: 1.0,
+            thumbnail: None,
+            mime: None,
+            thumbnail_raw: None,
+            thumb_sig: 0,
+            sampled_at: Instant::now(),
+        }
+    }
 }
 
 #[cfg(windows)]
 mod imp {
     use super::MediaSnapshot;
     use std::hash::{Hash, Hasher};
+    use std::time::Instant;
     use windows::Media::Control::{
         GlobalSystemMediaTransportControlsSessionManager,
         GlobalSystemMediaTransportControlsSessionPlaybackStatus,
@@ -38,6 +63,10 @@ mod imp {
     }
 
     pub fn query_media(include_base64: bool) -> MediaSnapshot {
+        query_media_cached(include_base64, None)
+    }
+
+    pub fn query_media_cached(include_base64: bool, cached_thumb_sig: Option<u64>) -> MediaSnapshot {
         let Ok(op) = GlobalSystemMediaTransportControlsSessionManager::RequestAsync() else {
             return MediaSnapshot::default();
         };
@@ -60,11 +89,18 @@ mod imp {
             .map(|s| s.to_string_lossy())
             .unwrap_or_default();
 
-        let playing = session
-            .GetPlaybackInfo()
-            .and_then(|p| p.PlaybackStatus())
+        let playback_info = session.GetPlaybackInfo().ok();
+        let playing = playback_info
+            .as_ref()
+            .and_then(|p| p.PlaybackStatus().ok())
             .map(|s| s == GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing)
             .unwrap_or(false);
+        let playback_rate = playback_info
+            .as_ref()
+            .and_then(|p| p.PlaybackRate().ok())
+            .and_then(|r| r.GetDouble().ok())
+            .filter(|&v| v.is_finite() && v >= 0.25 && v <= 4.0)
+            .unwrap_or(1.0);
 
         let mut thumbnail_raw = None;
         let mut mime = None;
@@ -74,7 +110,9 @@ mod imp {
                 if let Ok(stream) = stream_op.get() {
                     let size = stream.Size().unwrap_or(0);
                     thumb_size = size;
-                    if size > 0 && size <= 512 * 1024 {
+                    let sig_now = hash_sig(&title, &artist, thumb_size);
+                    let need_bytes = include_base64 || cached_thumb_sig != Some(sig_now);
+                    if need_bytes && size > 0 && size <= 512 * 1024 {
                         mime = stream
                             .ContentType()
                             .ok()
@@ -101,12 +139,18 @@ mod imp {
 
         let mut position = 0.0f64;
         let mut duration = 0.0f64;
+        let sampled_at = Instant::now();
         if let Ok(timeline) = session.GetTimelineProperties() {
+            let start_sec = timeline
+                .StartTime()
+                .map(|s| (s.Duration as f64) / 10_000_000.0)
+                .unwrap_or(0.0)
+                .max(0.0);
             if let Ok(pos) = timeline.Position() {
-                position = (pos.Duration as f64) / 10_000_000.0;
+                position = ((pos.Duration as f64) / 10_000_000.0 - start_sec).max(0.0);
             }
             if let Ok(end) = timeline.EndTime() {
-                duration = (end.Duration as f64) / 10_000_000.0;
+                duration = ((end.Duration as f64) / 10_000_000.0 - start_sec).max(0.0);
             }
             if playing {
                 if let Ok(updated) = timeline.LastUpdatedTime() {
@@ -114,7 +158,7 @@ mod imp {
                     if updated.UniversalTime > 125_911_584_000_000_000 && now_ticks > updated.UniversalTime {
                         let elapsed = (now_ticks - updated.UniversalTime) as f64 / 10_000_000.0;
                         if elapsed > 0.0 && elapsed < 3600.0 {
-                            position += elapsed;
+                            position += elapsed * playback_rate;
                         }
                     }
                 }
@@ -139,10 +183,12 @@ mod imp {
             position,
             duration,
             playing,
+            playback_rate,
             thumbnail,
             mime,
             thumbnail_raw,
             thumb_sig,
+            sampled_at,
         }
     }
 
@@ -183,10 +229,15 @@ mod imp {
 }
 
 #[cfg(windows)]
-pub use imp::query_media;
+pub use imp::{query_media, query_media_cached};
 
 #[cfg(not(windows))]
 pub fn query_media(_include_base64: bool) -> MediaSnapshot {
+    MediaSnapshot::default()
+}
+
+#[cfg(not(windows))]
+pub fn query_media_cached(_include_base64: bool, _cached_thumb_sig: Option<u64>) -> MediaSnapshot {
     MediaSnapshot::default()
 }
 

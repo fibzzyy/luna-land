@@ -109,7 +109,11 @@ impl UiConfig {
             return Self::default();
         };
         let mut cfg: UiConfig = serde_json::from_str(&raw).unwrap_or_default();
+        let prev_repo = cfg.update_repo.clone();
         cfg.normalize();
+        if cfg.update_repo != prev_repo {
+            let _ = cfg.save(dir);
+        }
         cfg
     }
 

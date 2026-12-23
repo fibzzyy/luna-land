@@ -76,7 +76,7 @@ mod imp {
         UpdateCheckResult, check_latest_release, download_and_install_update,
     };
     use crate::win_audio;
-    use crate::win_media::{MediaSnapshot, query_media};
+    use crate::win_media::{MediaSnapshot, query_media_cached};
     use crate::win_system::{
         CpuSampler, battery_status, capture_fullscreen_png, clipboard_get_text, clipboard_set_text,
         extract_otp, is_autostart_enabled, is_fullscreen_app_active, is_top_edge_covered,
@@ -217,6 +217,7 @@ mod imp {
         power_confirm_until: Option<Instant>,
         media_fetched: Instant,
         media_base_pos: f64,
+        media_clock_rate: f64,
         last_thumb_sig: u64,
 
         cpu_sampler: CpuSampler,
@@ -334,6 +335,7 @@ mod imp {
             power_confirm_until: None,
             media_fetched: Instant::now(),
             media_base_pos: 0.0,
+            media_clock_rate: 1.0,
             last_thumb_sig: 0,
             cpu_sampler: CpuSampler::default(),
             prev_charging: None,
@@ -936,6 +938,10 @@ mod imp {
                 if let Some(ref d) = direct {
                     self.vm.selected_ip = Some(d.ip.clone());
                     self.vm.direct_qr_step = 0;
+                } else {
+                    let (addrs, pref) = crate::shared::detect_lan_networks();
+                    self.vm.addresses = addrs.into_iter().map(|a| a.to_string()).collect();
+                    self.vm.selected_ip = pref.map(|a| a.to_string());
                 }
                 self.vm.direct_ap = direct;
             }
@@ -1049,8 +1055,9 @@ mod imp {
             self.media_poll_busy = true;
             let tx = self.bg_tx.clone();
             let hwnd_raw = self.hwnd as usize;
+            let cached_sig = (self.last_thumb_sig != 0).then_some(self.last_thumb_sig);
             std::thread::spawn(move || {
-                let snap = query_media(false);
+                let snap = query_media_cached(false, cached_sig);
                 let _ = tx.send(BgEvent::Media(snap));
                 unsafe { PostMessageW(hwnd_raw as HWND, WM_BG_EVENT, 0, 0) };
             });
@@ -1081,24 +1088,52 @@ mod imp {
                                     .and_then(decode_album_cover);
                             }
                             if same_playing_track {
-                                let extrap = self.media_base_pos + self.media_fetched.elapsed().as_secs_f64();
-                                let drift = snap.position - extrap;
-                                if drift.abs() > 0.35 {
-                                    self.media_base_pos = snap.position;
-                                    self.media_fetched = Instant::now();
+                                let now_m = Instant::now();
+                                let handoff = now_m.duration_since(snap.sampled_at).as_secs_f64();
+                                let snap_now = (snap.position + handoff * snap.playback_rate).max(0.0);
+                                let snap_now = if snap.duration > 0.0 {
+                                    snap_now.min(snap.duration)
+                                } else {
+                                    snap_now
+                                };
+                                let extrap = self.media_base_pos
+                                    + now_m.duration_since(self.media_fetched).as_secs_f64() * self.media_clock_rate;
+                                let drift = snap_now - extrap;
+                                if drift.abs() > 0.65 {
+                                    self.media_base_pos = snap_now;
+                                    self.media_fetched = now_m;
+                                    self.media_clock_rate = snap.playback_rate;
                                     hard_seeked = true;
-                                } else if drift.abs() > 0.06 {
-                                    let blended = (extrap + drift * 0.45).max(0.0);
-                                    self.media_base_pos = if snap.duration > 0.0 {
-                                        blended.min(snap.duration)
+                                } else {
+                                    let clamped = if snap.duration > 0.0 {
+                                        extrap.clamp(0.0, snap.duration)
                                     } else {
-                                        blended
+                                        extrap.max(0.0)
                                     };
-                                    self.media_fetched = Instant::now();
+                                    self.media_base_pos = clamped;
+                                    self.media_fetched = now_m;
+                                    self.media_clock_rate = if drift.abs() > 0.03 {
+                                        (snap.playback_rate + drift * 0.45)
+                                            .clamp(snap.playback_rate * 0.88, snap.playback_rate * 1.14)
+                                    } else {
+                                        snap.playback_rate
+                                    };
                                 }
                             } else {
-                                self.media_base_pos = snap.position;
-                                self.media_fetched = Instant::now();
+                                let now_m = Instant::now();
+                                let handoff = if snap.playing {
+                                    now_m.duration_since(snap.sampled_at).as_secs_f64() * snap.playback_rate
+                                } else {
+                                    0.0
+                                };
+                                let pos_now = (snap.position + handoff).max(0.0);
+                                self.media_base_pos = if snap.duration > 0.0 {
+                                    pos_now.min(snap.duration)
+                                } else {
+                                    pos_now
+                                };
+                                self.media_fetched = now_m;
+                                self.media_clock_rate = snap.playback_rate;
                             }
 
                             let track_key = format!("{}::{}", snap.title.trim(), snap.artist.trim());
@@ -1132,7 +1167,8 @@ mod imp {
                         }
                         let mut snap_synced = snap;
                         if snap_synced.available && snap_synced.playing {
-                            let live_pos = self.media_base_pos + self.media_fetched.elapsed().as_secs_f64();
+                            let live_pos = self.media_base_pos
+                                + self.media_fetched.elapsed().as_secs_f64() * self.media_clock_rate;
                             snap_synced.position = if snap_synced.duration > 0.0 {
                                 live_pos.min(snap_synced.duration)
                             } else {
@@ -1446,7 +1482,7 @@ mod imp {
             if (self.vm.expanded && self.poll_tick % 2 == 0) || (self.vm.config.show_sys_pill && self.poll_tick % 2 == 0) {
                 self.refresh_telemetry();
                 need_paint = true;
-            } else if !self.vm.expanded && self.poll_tick % 12 == 0 && self.is_spring_settled() {
+            } else if !self.vm.expanded && !self.vm.media.playing && self.poll_tick % 12 == 0 && self.is_spring_settled() {
                 self.renderer.compact_buffers();
                 trim_working_set();
             }
@@ -1544,14 +1580,14 @@ mod imp {
             if animating_media {
                 self.vm.eq_phase += total_dt * 5.2;
                 let elapsed = now.duration_since(self.media_fetched).as_secs_f64();
-                let pos = self.media_base_pos + elapsed;
+                let pos = self.media_base_pos + elapsed * self.media_clock_rate;
                 self.vm.media.position = if self.vm.media.duration > 0.0 {
                     pos.min(self.vm.media.duration)
                 } else {
                     pos
                 };
                 let prev_lyric_idx = self.vm.lyric_active_idx;
-                let lyric_sliding = self.vm.advance_lyric_anim(total_dt);
+                let _lyric_sliding = self.vm.advance_lyric_anim(total_dt);
                 if self.vm.lyric_active_idx != prev_lyric_idx
                     || (!self.vm.lyrics.is_empty() && self.vm.lyric_wait_info().is_some())
                 {
@@ -1559,12 +1595,11 @@ mod imp {
                 }
                 let is_expand_collapse_morph = (self.vm.expanded && (self.vm.cur_h - self.vm.expanded_size().1).abs() > 4.0)
                     || (!self.vm.expanded && self.vm.cur_h > 46.0);
-                let eq_interval = if lyric_sliding {
-                    Duration::from_millis(8)
-                } else {
-                    Duration::from_millis(16)
-                };
-                if !is_expand_collapse_morph && now.duration_since(self.last_eq_paint) >= eq_interval {
+                let showing_live_lyrics = !self.vm.lyrics.is_empty()
+                    && (!self.vm.expanded || self.vm.active_tab == Tab::Music);
+                let draw_now = showing_live_lyrics
+                    || now.duration_since(self.last_eq_paint) >= Duration::from_millis(14);
+                if !is_expand_collapse_morph && draw_now {
                     self.last_eq_paint = now;
                     eq_due = true;
                     if self.vm.expanded && self.vm.active_tab == Tab::Music {
@@ -1587,7 +1622,10 @@ mod imp {
                         self.keep_fixed_canvas = false;
                         shrunk_mini = true;
                     }
-                } else if self.keep_fixed_canvas && !self.trim_scheduled {
+                } else if self.keep_fixed_canvas
+                    && !self.trim_scheduled
+                    && !(self.vm.media.playing && !self.vm.lyrics.is_empty())
+                {
                     self.trim_scheduled = true;
                     unsafe { SetTimer(self.hwnd, TIMER_TRIM, 1200, None) };
                 }
@@ -1640,6 +1678,7 @@ mod imp {
                     || self.vm.hovered_capsule
                     || self.vm.pressed_capsule
                     || self.vm.toast.is_some()
+                    || (self.vm.media.playing && !self.vm.lyrics.is_empty())
                     || !self.is_spring_settled()
                     || self.keep_fixed_canvas);
             if fixed_canvas {
@@ -1877,19 +1916,15 @@ mod imp {
                 }
                 Action::TogglePair => {
                     if self.vm.pairing_key.is_none() {
-                        let addrs: Vec<String> = if_addrs::get_if_addrs()
-                            .unwrap_or_default()
-                            .into_iter()
-                            .filter_map(|i| match i.ip() {
-                                std::net::IpAddr::V4(ip) if ip.is_private() || ip.is_link_local() => Some(ip.to_string()),
-                                _ => None,
-                            })
-                            .collect();
-                        if !addrs.is_empty() {
-                            self.vm.addresses = addrs;
-                            if self.vm.selected_ip.is_none() {
-                                self.vm.selected_ip = self.vm.addresses.first().cloned();
-                            }
+                        let (addrs, pref) = crate::shared::detect_lan_networks();
+                        self.vm.addresses = addrs.into_iter().map(|a| a.to_string()).collect();
+                        let cur_valid = self
+                            .vm
+                            .selected_ip
+                            .as_ref()
+                            .is_some_and(|ip| self.vm.addresses.contains(ip));
+                        if !cur_valid {
+                            self.vm.selected_ip = pref.map(|a| a.to_string());
                         }
                         if self.vm.addresses.is_empty() {
                             self.show_notice(if en {
@@ -1907,6 +1942,9 @@ mod imp {
                         }
                         self.vm.direct_ap = None;
                         self.vm.direct_qr_step = 0;
+                        let (addrs, pref) = crate::shared::detect_lan_networks();
+                        self.vm.addresses = addrs.into_iter().map(|a| a.to_string()).collect();
+                        self.vm.selected_ip = pref.map(|a| a.to_string());
                         crate::shared::stop_phone_server(&self.app);
                     }
                     self.sync_library_from_shared(false);

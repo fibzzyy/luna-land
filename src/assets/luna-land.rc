@@ -2,8 +2,8 @@
 1 24 "luna-land.manifest"
 
 1 VERSIONINFO
-FILEVERSION 0,2,0,0
-PRODUCTVERSION 0,2,0,0
+FILEVERSION 0,2,1,0
+PRODUCTVERSION 0,2,1,0
 FILEFLAGSMASK 0x3fL
 FILEFLAGS 0x0L
 FILEOS 0x40004L
@@ -16,12 +16,12 @@ BEGIN
     BEGIN
       VALUE "CompanyName", "Lunare"
       VALUE "FileDescription", "Luna Land"
-      VALUE "FileVersion", "0.2.0"
+      VALUE "FileVersion", "0.2.1"
       VALUE "InternalName", "luna-land"
       VALUE "LegalCopyright", "MIT License"
       VALUE "OriginalFilename", "Luna Land.exe"
       VALUE "ProductName", "Luna Land"
-      VALUE "ProductVersion", "0.2.0"
+      VALUE "ProductVersion", "0.2.1"
     END
   END
   BLOCK "VarFileInfo"

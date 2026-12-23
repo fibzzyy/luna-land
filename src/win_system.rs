@@ -874,26 +874,32 @@ mod imp {
             return true;
         }
         let text = String::from_utf8_lossy(&out.stdout);
+        let mut tcp_ok = false;
+        let mut udp_ok = false;
         for line in text.lines() {
             let low = line.to_ascii_lowercase();
             if !low.contains("action=allow") || !low.contains("active=true") || !low.contains("dir=in") {
-                continue;
-            }
-            if low.contains("protocol=") && !low.contains("protocol=6") {
                 continue;
             }
             let covers_public = low.contains("profile=public") || !low.contains("profile=");
             if !covers_public {
                 continue;
             }
-            if low.contains(&format!("app={exe_low}|"))
-                || low.ends_with(&format!("app={exe_low}"))
-                || low.contains("lport=51820")
-            {
-                return true;
+            let matches_app = low.contains(&format!("app={exe_low}|"))
+                || low.ends_with(&format!("app={exe_low}"));
+            if !matches_app {
+                continue;
+            }
+            if !low.contains("protocol=") {
+                tcp_ok = true;
+                udp_ok = true;
+            } else if low.contains("protocol=6") {
+                tcp_ok = true;
+            } else if low.contains("protocol=17") {
+                udp_ok = true;
             }
         }
-        false
+        tcp_ok && udp_ok
     }
 
     pub fn request_public_firewall_allow() -> bool {
@@ -902,10 +908,10 @@ mod imp {
         };
         let exe_s = exe.to_string_lossy();
         let params = format!(
-            "advfirewall firewall add rule name=\"Luna Land (Offline Transfer)\" dir=in action=allow program=\"{exe_s}\" profile=any protocol=TCP enable=yes"
+            "/c netsh advfirewall firewall delete rule name=\"Luna Land (Offline Transfer)\" >nul 2>&1 & netsh advfirewall firewall delete rule name=\"Luna Land Transfer\" >nul 2>&1 & netsh advfirewall firewall add rule name=\"Luna Land Transfer\" dir=in action=allow program=\"{exe_s}\" profile=any protocol=any enable=yes"
         );
         let verb = wide("runas");
-        let file = wide("netsh");
+        let file = wide("cmd.exe");
         let args = wide(&params);
         let res = unsafe {
             ShellExecuteW(

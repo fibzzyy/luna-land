@@ -696,19 +696,48 @@ impl AppRenderer {
                 C_FAINT,
                 Align::Center,
             );
-            self.draw_chip_btn(
-                pm,
-                s,
-                vm,
-                lx + (lw - 96.0) * 0.5,
-                by + bh - 34.0,
-                96.0,
-                24.0,
-                "Reset QR",
-                false,
-                AppAction::ResetQrSession,
-                hits,
-            );
+            if !vm.fw_public_ok {
+                self.draw_chip_btn(
+                    pm,
+                    s,
+                    vm,
+                    lx,
+                    by + bh - 34.0,
+                    lw * 0.58,
+                    24.0,
+                    if en { "Allow Firewall" } else { "Buka Firewall" },
+                    false,
+                    AppAction::AllowFirewall,
+                    hits,
+                );
+                self.draw_chip_btn(
+                    pm,
+                    s,
+                    vm,
+                    lx + lw * 0.62,
+                    by + bh - 34.0,
+                    lw * 0.38,
+                    24.0,
+                    "Reset QR",
+                    false,
+                    AppAction::ResetQrSession,
+                    hits,
+                );
+            } else {
+                self.draw_chip_btn(
+                    pm,
+                    s,
+                    vm,
+                    lx + (lw - 96.0) * 0.5,
+                    by + bh - 34.0,
+                    96.0,
+                    24.0,
+                    "Reset QR",
+                    false,
+                    AppAction::ResetQrSession,
+                    hits,
+                );
+            }
         } else {
             let mid_x = x + left_w * 0.5;
             self.fill_rounded(pm, s, mid_x - 28.0, by + 92.0, 56.0, 56.0, 16.0, C_SUBTLE);
@@ -1889,6 +1918,10 @@ mod host {
                 if let Some(ref d) = direct {
                     self.vm.selected_ip = Some(d.ip.clone());
                     self.vm.direct_qr_step = 0;
+                } else {
+                    let (addrs, pref) = crate::shared::detect_lan_networks();
+                    self.vm.addresses = addrs.into_iter().map(|a| a.to_string()).collect();
+                    self.vm.selected_ip = pref.map(|a| a.to_string());
                 }
                 self.vm.direct_ap = direct;
             }
@@ -1954,6 +1987,9 @@ mod host {
                     self.vm.tab = t;
                     self.vm.scroll_y = 0.0;
                     self.vm.note_focused = false;
+                    if matches!(t, NavTab::Transfer) {
+                        self.vm.fw_public_ok = crate::win_system::is_public_firewall_allowed();
+                    }
                     self.sync_state();
                 }
                 AppAction::OpenGuide => {
@@ -2040,24 +2076,21 @@ mod host {
                 }
                 AppAction::ToggleSameWifi => {
                     if self.vm.pairing_key.is_none() {
-                        let addrs: Vec<String> = if_addrs::get_if_addrs()
-                            .unwrap_or_default()
-                            .into_iter()
-                            .filter_map(|i| match i.ip() {
-                                std::net::IpAddr::V4(ip) if ip.is_private() || ip.is_link_local() => Some(ip.to_string()),
-                                _ => None,
-                            })
-                            .collect();
-                        if !addrs.is_empty() {
-                            self.vm.addresses = addrs;
-                            if self.vm.selected_ip.is_none() {
-                                self.vm.selected_ip = self.vm.addresses.first().cloned();
-                            }
+                        let (addrs, pref) = crate::shared::detect_lan_networks();
+                        self.vm.addresses = addrs.into_iter().map(|a| a.to_string()).collect();
+                        let cur_valid = self
+                            .vm
+                            .selected_ip
+                            .as_ref()
+                            .is_some_and(|ip| self.vm.addresses.contains(ip));
+                        if !cur_valid {
+                            self.vm.selected_ip = pref.map(|a| a.to_string());
                         }
                         if self.vm.addresses.is_empty() {
                             self.toast(if en { "No Wi-Fi found — use Direct Offline." } else { "Tidak ada Wi-Fi — pakai Direct Offline." });
                         } else {
                             crate::shared::activate_saved_pairing(&self.app);
+                            self.vm.fw_public_ok = crate::win_system::is_public_firewall_allowed();
                         }
                     } else {
                         {
@@ -2066,6 +2099,9 @@ mod host {
                         }
                         self.vm.direct_ap = None;
                         self.vm.direct_qr_step = 0;
+                        let (addrs, pref) = crate::shared::detect_lan_networks();
+                        self.vm.addresses = addrs.into_iter().map(|a| a.to_string()).collect();
+                        self.vm.selected_ip = pref.map(|a| a.to_string());
                         crate::shared::stop_phone_server(&self.app);
                     }
                     self.sync_state();

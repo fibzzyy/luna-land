@@ -1,5 +1,5 @@
 use serde::{Deserialize, Serialize};
-use std::net::Ipv4Addr;
+use std::net::{Ipv4Addr, UdpSocket};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU16, Ordering};
 use std::sync::{Arc, Mutex};
@@ -11,6 +11,116 @@ use crate::updater::UpdateCheckResult;
 use crate::win_wifidirect::{DirectApHandle, DirectApInfo};
 
 pub const PREFERRED_PHONE_PORT: u16 = 51820;
+
+fn is_virtual_or_internal_iface(name: &str) -> bool {
+    let low = name.to_ascii_lowercase();
+    low.contains("virtualbox")
+        || low.contains("vmware")
+        || low.contains("vethernet")
+        || low.contains("hyper-v")
+        || low.contains("wsl")
+        || low.contains("docker")
+        || low.contains("tailscale")
+        || low.contains("zerotier")
+        || low.contains("hamachi")
+        || low.contains("radmin")
+        || low.contains("bluetooth")
+        || low.contains("local area connection*")
+        || low.contains("wi-fi direct")
+        || low.contains("loopback")
+}
+
+pub fn rank_lan_ips(candidates: &[(String, Ipv4Addr)], default_route: Option<Ipv4Addr>) -> (Vec<Ipv4Addr>, Option<Ipv4Addr>) {
+    let mut primary: Vec<Ipv4Addr> = Vec::new();
+    let mut secondary: Vec<Ipv4Addr> = Vec::new();
+    let mut link_local: Vec<Ipv4Addr> = Vec::new();
+
+    for (name, ip) in candidates {
+        let ip = *ip;
+        if ip.is_loopback() || ip.is_unspecified() {
+            continue;
+        }
+        if ip.octets() == [192, 168, 137, 1] {
+            continue;
+        }
+        let is_vbox_subnet = ip.octets()[0] == 192 && ip.octets()[1] == 168 && ip.octets()[2] == 56;
+        if ip.is_link_local() {
+            link_local.push(ip);
+        } else if ip.is_private() {
+            if is_virtual_or_internal_iface(name) || is_vbox_subnet {
+                secondary.push(ip);
+            } else {
+                primary.push(ip);
+            }
+        }
+    }
+
+    primary.sort_unstable();
+    primary.dedup();
+    secondary.sort_unstable();
+    secondary.dedup();
+    link_local.sort_unstable();
+    link_local.dedup();
+
+    let mut ordered: Vec<Ipv4Addr> = Vec::new();
+    if let Some(def) = default_route {
+        if def.is_private() && !def.is_loopback() && def.octets() != [192, 168, 137, 1] {
+            ordered.push(def);
+        }
+    }
+    for ip in primary {
+        if !ordered.contains(&ip) {
+            ordered.push(ip);
+        }
+    }
+    if ordered.is_empty() {
+        for ip in secondary {
+            if !ordered.contains(&ip) {
+                ordered.push(ip);
+            }
+        }
+    } else {
+        for ip in secondary {
+            if !ordered.contains(&ip) {
+                ordered.push(ip);
+            }
+        }
+    }
+    if ordered.is_empty() {
+        for ip in link_local {
+            if !ordered.contains(&ip) {
+                ordered.push(ip);
+            }
+        }
+    }
+
+    let preferred = ordered.first().copied();
+    (ordered, preferred)
+}
+
+pub fn detect_lan_networks() -> (Vec<Ipv4Addr>, Option<Ipv4Addr>) {
+    let candidates: Vec<(String, Ipv4Addr)> = if_addrs::get_if_addrs()
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|iface| match iface.ip() {
+            std::net::IpAddr::V4(ip) if ip.is_private() || ip.is_link_local() => Some((iface.name, ip)),
+            _ => None,
+        })
+        .collect();
+
+    let default_route = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))
+        .and_then(|socket| {
+            socket.connect(("192.0.2.1", 9))?;
+            socket.local_addr()
+        })
+        .ok()
+        .and_then(|address| match address.ip() {
+            std::net::IpAddr::V4(ip) if ip.is_private() => Some(ip),
+            _ => None,
+        });
+
+    rank_lan_ips(&candidates, default_route)
+}
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Entry {
@@ -110,6 +220,10 @@ pub fn activate_saved_pairing(app: &Shared) -> String {
     };
     let mut lib = app.library.lock().unwrap();
     lib.pairing = Some(key.clone());
+    drop(lib);
+    if !crate::win_system::is_public_firewall_allowed() {
+        let _ = crate::win_system::request_public_firewall_allow();
+    }
     key
 }
 
@@ -214,4 +328,25 @@ pub fn add_local_file(app: &App, src_path: &Path, auto_share: bool) -> Result<En
         return Err(e.to_string());
     }
     Ok(entry)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rank_lan_ips_prefers_wifi_over_virtualbox_and_apipa() {
+        let candidates = vec![
+            ("Ethernet 2".into(), Ipv4Addr::new(192, 168, 56, 1)),
+            ("Local Area Connection* 10".into(), Ipv4Addr::new(169, 254, 179, 20)),
+            ("Ethernet".into(), Ipv4Addr::new(169, 254, 57, 149)),
+            ("Wi-Fi 2".into(), Ipv4Addr::new(192, 168, 0, 106)),
+            ("Local Area Connection* 10".into(), Ipv4Addr::new(192, 168, 137, 1)),
+        ];
+        let (ordered, preferred) = rank_lan_ips(&candidates, Some(Ipv4Addr::new(192, 168, 0, 106)));
+        assert_eq!(preferred, Some(Ipv4Addr::new(192, 168, 0, 106)));
+        assert_eq!(ordered[0], Ipv4Addr::new(192, 168, 0, 106));
+        assert!(!ordered.contains(&Ipv4Addr::new(169, 254, 57, 149)));
+        assert!(!ordered.contains(&Ipv4Addr::new(192, 168, 137, 1)));
+    }
 }

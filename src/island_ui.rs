@@ -455,9 +455,10 @@ impl IslandViewModel {
             return None;
         }
         let t = self.media.position + self.lyric_offset;
+        let t_switch = t + 0.18;
         let mut idx = None;
         for (i, line) in self.lyrics.iter().enumerate() {
-            if line.seconds <= t {
+            if line.seconds <= t_switch {
                 idx = Some(i);
             } else {
                 break;
@@ -470,10 +471,8 @@ impl IslandViewModel {
             .get(i + 1)
             .map(|l| l.seconds)
             .unwrap_or_else(|| (start + 4.2).max(self.media.duration.min(start + 6.0)));
-        let dur = (end - start).clamp(0.8, 12.0);
-        let char_cnt = self.lyrics[i].text.chars().count().max(6) as f64;
-        let natural_dur = (char_cnt * 0.145).clamp(1.6, 5.8);
-        let sweep_dur = dur.min(natural_dur.max(dur * 0.65)).max(0.8);
+        let dur = (end - start).clamp(0.75, 12.0);
+        let sweep_dur = (dur * 0.88).clamp(0.65, 9.5);
         let prog = ((t - start) / sweep_dur).clamp(0.0, 1.0) as f32;
         Some((i, self.lyrics[i].text.as_str(), prog))
     }
@@ -522,19 +521,19 @@ impl IslandViewModel {
             };
             self.lyric_active_idx = cur_idx;
             self.lyric_scroll = if forward { 1.0 } else { -1.0 };
-            self.lyric_scroll_vel = if forward { -0.9 } else { 0.9 };
+            self.lyric_scroll_vel = 0.0;
             self.lyric_anim = 0.0;
             active_motion = true;
         }
         if self.lyric_scroll != 0.0 || self.lyric_scroll_vel != 0.0 {
-            let steps = ((dt / 0.004).ceil() as usize).clamp(1, 10);
+            let steps = ((dt / 0.002).ceil() as usize).clamp(1, 14);
             let sub = dt / steps as f32;
             for _ in 0..steps {
-                let acc = -self.lyric_scroll * 185.0 - self.lyric_scroll_vel * 22.0;
+                let acc = -self.lyric_scroll * 138.0 - self.lyric_scroll_vel * 23.5;
                 self.lyric_scroll_vel += acc * sub;
                 self.lyric_scroll += self.lyric_scroll_vel * sub;
             }
-            if self.lyric_scroll.abs() < 0.002 && self.lyric_scroll_vel.abs() < 0.02 {
+            if self.lyric_scroll.abs() < 0.0015 && self.lyric_scroll_vel.abs() < 0.015 {
                 self.lyric_scroll = 0.0;
                 self.lyric_scroll_vel = 0.0;
             } else {
@@ -4123,10 +4122,14 @@ impl IslandRenderer {
             if gw <= 0 || gh <= 0 {
                 continue;
             }
-            let gx0 = (base_x + rel_x + metrics.xmin as f32).round() as i32;
-            if (gx0 + gw) as f32 <= view_x0 || (gx0 as f32) >= view_x1 {
+            let gx_f = base_x + rel_x + metrics.xmin as f32;
+            let gx_i = gx_f.floor() as i32;
+            if (gx_i + gw + 1) as f32 <= view_x0 || (gx_i as f32) >= view_x1 {
                 continue;
             }
+            let frac_x = (gx_f - gx_i as f32).clamp(0.0, 1.0);
+            let wx0 = 1.0 - frac_x;
+            let wx1 = frac_x;
             let gy_f = baseline_f + w_dy - (metrics.ymin + gh) as f32;
             let gy_i = gy_f.floor() as i32;
             let frac_y = (gy_f - gy_i as f32).clamp(0.0, 1.0);
@@ -4150,8 +4153,8 @@ impl IslandRenderer {
                 }
                 let r_top = if by < gh { Some((by * gw) as usize) } else { None };
                 let r_bot = if by > 0 { Some(((by - 1) * gw) as usize) } else { None };
-                for bx in 0..gw {
-                    let tx = gx0 + bx;
+                for bx in 0..=gw {
+                    let tx = gx_i + bx;
                     if tx < 0 || tx >= pm_w {
                         continue;
                     }
@@ -4159,9 +4162,13 @@ impl IslandRenderer {
                     if tx_f < view_x0 || tx_f > view_x1 {
                         continue;
                     }
-                    let c0 = r_top.map(|o| bmp[o + bx as usize] as f32).unwrap_or(0.0);
-                    let c1 = r_bot.map(|o| bmp[o + bx as usize] as f32).unwrap_or(0.0);
-                    let cov_raw = (c0 * wy0 + c1 * wy1) / 255.0;
+                    let t00 = if bx < gw { r_top.map(|o| bmp[o + bx as usize] as f32).unwrap_or(0.0) } else { 0.0 };
+                    let t10 = if bx > 0 { r_top.map(|o| bmp[o + (bx - 1) as usize] as f32).unwrap_or(0.0) } else { 0.0 };
+                    let t01 = if bx < gw { r_bot.map(|o| bmp[o + bx as usize] as f32).unwrap_or(0.0) } else { 0.0 };
+                    let t11 = if bx > 0 { r_bot.map(|o| bmp[o + (bx - 1) as usize] as f32).unwrap_or(0.0) } else { 0.0 };
+                    let row0 = t00 * wx0 + t10 * wx1;
+                    let row1 = t01 * wx0 + t11 * wx1;
+                    let cov_raw = (row0 * wy0 + row1 * wy1) / 255.0;
                     if cov_raw <= 0.02 {
                         continue;
                     }

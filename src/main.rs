@@ -15,7 +15,7 @@ mod win_wifidirect;
 
 use std::{
     error::Error,
-    net::{Ipv4Addr, SocketAddrV4, UdpSocket},
+    net::{Ipv4Addr, SocketAddrV4},
     path::PathBuf,
     sync::{
         Arc, Mutex,
@@ -124,29 +124,7 @@ fn resolve_data_dir(custom: Option<PathBuf>) -> PathBuf {
 }
 
 fn detect_networks() -> (Vec<Ipv4Addr>, Option<Ipv4Addr>) {
-    let mut addresses: Vec<_> = if_addrs::get_if_addrs()
-        .unwrap_or_default()
-        .into_iter()
-        .filter_map(|interface| match interface.ip() {
-            std::net::IpAddr::V4(ip) if ip.is_private() || ip.is_link_local() => Some(ip),
-            _ => None,
-        })
-        .collect();
-    addresses.sort_unstable();
-    addresses.dedup();
-
-    let preferred = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))
-        .and_then(|socket| {
-            socket.connect(("192.0.2.1", 9))?;
-            socket.local_addr()
-        })
-        .ok()
-        .and_then(|address| match address.ip() {
-            std::net::IpAddr::V4(ip) if addresses.contains(&ip) => Some(ip),
-            _ => None,
-        })
-        .or_else(|| addresses.first().copied());
-    (addresses, preferred)
+    shared::detect_lan_networks()
 }
 
 fn load_app(directory: PathBuf) -> Result<Shared, Box<dyn Error>> {

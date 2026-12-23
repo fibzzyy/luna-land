@@ -21,7 +21,8 @@ impl DirectApInfo {
 mod imp {
     use super::DirectApInfo;
     use std::collections::HashSet;
-    use std::net::Ipv4Addr;
+    use std::net::{Ipv4Addr, SocketAddrV4, UdpSocket};
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex, mpsc};
     use std::time::{Duration, Instant};
     use uuid::Uuid;
@@ -61,8 +62,13 @@ mod imp {
 
                 match attempt {
                     Ok((publisher, listener, devices, info)) => {
+                        let gw_ip: Ipv4Addr = info.ip.parse().unwrap_or(Ipv4Addr::new(192, 168, 137, 1));
+                        let dhcp_stop = Arc::new(AtomicBool::new(false));
+                        let dhcp_stop_bg = dhcp_stop.clone();
+                        std::thread::spawn(move || run_micro_dhcp(gw_ip, dhcp_stop_bg));
                         let _ = ready_tx.send(Ok(info));
                         let _ = stop_rx.recv();
+                        dhcp_stop.store(true, Ordering::SeqCst);
                         let _ = publisher.Stop();
                         drop(devices);
                         drop(listener);
@@ -282,6 +288,108 @@ mod imp {
             .copied()
             .find(|ip| ip.is_private() && !pre_ips.contains(ip))
     }
+
+    pub(crate) fn build_dhcp_reply(req: &[u8], server_ip: Ipv4Addr) -> Option<Vec<u8>> {
+        if req.len() < 240 || req[0] != 1 || req[236..240] != [99, 130, 83, 99] {
+            return None;
+        }
+        let mut msg_type: Option<u8> = None;
+        let mut requested_ip: Option<Ipv4Addr> = None;
+        let mut i = 240;
+        while i < req.len() {
+            let opt = req[i];
+            if opt == 255 {
+                break;
+            }
+            if opt == 0 {
+                i += 1;
+                continue;
+            }
+            if i + 1 >= req.len() {
+                break;
+            }
+            let len = req[i + 1] as usize;
+            if i + 2 + len > req.len() {
+                break;
+            }
+            let val = &req[i + 2..i + 2 + len];
+            if opt == 53 && len == 1 {
+                msg_type = Some(val[0]);
+            } else if opt == 50 && len == 4 {
+                requested_ip = Some(Ipv4Addr::new(val[0], val[1], val[2], val[3]));
+            }
+            i += 2 + len;
+        }
+
+        let reply_type = match msg_type? {
+            1 => 2u8,
+            3 => 5u8,
+            _ => return None,
+        };
+
+        let gw = server_ip.octets();
+        let client_ip = requested_ip
+            .filter(|ip| {
+                let o = ip.octets();
+                o[0] == gw[0] && o[1] == gw[1] && o[2] == gw[2] && o[3] >= 2 && o[3] <= 250 && o[3] != gw[3]
+            })
+            .unwrap_or_else(|| {
+                let mut hash = 0u32;
+                for &b in &req[28..34] {
+                    hash = hash.wrapping_mul(31).wrapping_add(b as u32);
+                }
+                let mut host = 20u8 + (hash % 180) as u8;
+                if host == gw[3] {
+                    host = host.saturating_add(1);
+                }
+                Ipv4Addr::new(gw[0], gw[1], gw[2], host)
+            });
+
+        let mut resp = vec![0u8; 300];
+        resp[0] = 2;
+        resp[1] = req[1];
+        resp[2] = req[2];
+        resp[4..8].copy_from_slice(&req[4..8]);
+        resp[10] = 0x80;
+        resp[16..20].copy_from_slice(&client_ip.octets());
+        resp[20..24].copy_from_slice(&gw);
+        resp[28..44].copy_from_slice(&req[28..44]);
+        resp[236..240].copy_from_slice(&[99, 130, 83, 99]);
+
+        let opts: [u8; 22] = [
+            53, 1, reply_type,
+            54, 4, gw[0], gw[1], gw[2], gw[3],
+            51, 4, 0, 0, 0x0e, 0x10,
+            1, 4, 255, 255, 255, 0,
+            255,
+        ];
+        resp[240..240 + opts.len()].copy_from_slice(&opts);
+        Some(resp)
+    }
+
+    fn run_micro_dhcp(server_ip: Ipv4Addr, stop: Arc<AtomicBool>) {
+        let mut sock = None;
+        for _ in 0..8 {
+            if let Ok(s) = UdpSocket::bind(SocketAddrV4::new(server_ip, 67)) {
+                sock = Some(s);
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(120));
+        }
+        let Some(socket) = sock else {
+            return;
+        };
+        let _ = socket.set_broadcast(true);
+        let _ = socket.set_read_timeout(Some(Duration::from_millis(250)));
+        let mut buf = [0u8; 1024];
+        while !stop.load(Ordering::Relaxed) {
+            if let Ok((len, _src)) = socket.recv_from(&mut buf) {
+                if let Some(reply) = build_dhcp_reply(&buf[..len], server_ip) {
+                    let _ = socket.send_to(&reply, SocketAddrV4::new(Ipv4Addr::BROADCAST, 68));
+                }
+            }
+        }
+    }
 }
 
 #[cfg(windows)]
@@ -342,6 +450,35 @@ mod tests {
             super::imp::pick_wfd_gateway_ip(&after, &pre),
             Some(Ipv4Addr::new(192, 168, 137, 1))
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn micro_dhcp_answers_discover_and_request() {
+        use std::net::Ipv4Addr;
+
+        let gw = Ipv4Addr::new(192, 168, 137, 1);
+        let mut req = vec![0u8; 260];
+        req[0] = 1;
+        req[1] = 1;
+        req[2] = 6;
+        req[4..8].copy_from_slice(&[0x12, 0x34, 0x56, 0x78]);
+        req[28..34].copy_from_slice(&[0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0x01]);
+        req[236..240].copy_from_slice(&[99, 130, 83, 99]);
+        req[240..244].copy_from_slice(&[53, 1, 1, 255]);
+
+        let offer = super::imp::build_dhcp_reply(&req, gw).expect("DHCPOFFER expected");
+        assert_eq!(offer[0], 2);
+        assert_eq!(&offer[4..8], &[0x12, 0x34, 0x56, 0x78]);
+        assert_eq!(&offer[16..19], &[192, 168, 137]);
+        assert!(offer[19] >= 20 && offer[19] <= 200);
+        assert_eq!(&offer[240..243], &[53, 1, 2]);
+
+        let offered_last = offer[19];
+        req[240..250].copy_from_slice(&[53, 1, 3, 50, 4, 192, 168, 137, offered_last, 255]);
+        let ack = super::imp::build_dhcp_reply(&req, gw).expect("DHCPACK expected");
+        assert_eq!(ack[19], offered_last);
+        assert_eq!(&ack[240..243], &[53, 1, 5]);
     }
 
     #[cfg(windows)]
