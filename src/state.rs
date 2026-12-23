@@ -60,6 +60,8 @@ pub struct UiConfig {
     pub prayer_alert: bool,
     #[serde(alias = "UpdateRepo")]
     pub update_repo: String,
+    #[serde(alias = "DismissedUpdateVersion", default)]
+    pub dismissed_update_version: String,
     #[serde(alias = "SavedPairingKey", default)]
     pub saved_pairing_key: String,
     #[serde(alias = "SavedDirectSsid", default)]
@@ -92,6 +94,7 @@ impl Default for UiConfig {
             city: "jakarta".into(),
             prayer_alert: false,
             update_repo: DEFAULT_UPDATE_REPO.into(),
+            dismissed_update_version: String::new(),
             saved_pairing_key: String::new(),
             saved_direct_ssid: String::new(),
             saved_direct_pass: String::new(),

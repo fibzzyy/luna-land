@@ -68,8 +68,8 @@ mod imp {
     use crate::island_ui::{
         ACTIVE_W, Action, AgentActivity, CanvasMode, DownloadView, HitTarget, HudKind,
         IslandRenderer, IslandViewModel, LYRIC_PILL_H, MINI_ACTIVE_H, MINI_ACTIVE_W, PingStatus,
-        ShelfFileView, ShelfNoteView, Tab, TextFieldId, ToastState, UpdateStatus,
-        decode_album_cover,
+        ShelfFileView, ShelfNoteView, Tab, TextFieldId, ToastState, UpdateBannerState,
+        UpdateStatus, decode_album_cover,
     };
     use crate::shared::{Note, Shared, add_local_file, persist_library};
     use crate::state::{UiConfig, parse_lrc};
@@ -93,6 +93,8 @@ mod imp {
     const TIMER_HOVER_EXPAND: usize = 5;
     const TIMER_PEEK: usize = 6;
     const TIMER_SINGLE_CLICK: usize = 7;
+    const TIMER_TOUR_START: usize = 8;
+    const TIMER_AUTO_UPDATE: usize = 9;
     const WM_MOUSELEAVE: u32 = 0x02A3;
     const WM_TRAY: u32 = WM_APP + 10;
     const WM_BG_EVENT: u32 = WM_APP + 11;
@@ -171,6 +173,7 @@ mod imp {
         Media(MediaSnapshot),
         Lyrics(String, Option<String>),
         UpdateChecked(Result<UpdateCheckResult, String>),
+        AutoUpdateChecked(Result<UpdateCheckResult, String>),
         UpdateProgress(u8),
         UpdateFinished(Result<String, String>),
         DirectApReady(Result<crate::win_wifidirect::DirectApInfo, String>),
@@ -242,6 +245,7 @@ mod imp {
         prev_dl_time: Instant,
         active_dl_names: Vec<String>,
         latest_release: Option<UpdateCheckResult>,
+        pending_update_banner: Option<UpdateBannerState>,
         tray_added: bool,
         mini_override: Option<bool>,
         ignore_next_lbuttonup: bool,
@@ -359,6 +363,7 @@ mod imp {
             prev_dl_time: Instant::now(),
             active_dl_names: Vec::new(),
             latest_release: None,
+            pending_update_banner: None,
             tray_added: false,
             mini_override: None,
             ignore_next_lbuttonup: false,
@@ -487,6 +492,10 @@ mod imp {
             SetTimer(hwnd, TIMER_SECOND, 1000, None);
             SetTimer(hwnd, TIMER_PEEK, 320, None);
             SetTimer(hwnd, TIMER_TRIM, 1500, None);
+            SetTimer(hwnd, TIMER_AUTO_UPDATE, 12_000, None);
+            if !h.vm.config.onboarded {
+                SetTimer(hwnd, TIMER_TOUR_START, 750, None);
+            }
             if open_app_on_start {
                 crate::app_win::open_or_focus(h.app.clone());
             }
@@ -633,7 +642,7 @@ mod imp {
             if self.mini_override == Some(false) && !top_covered {
                 self.mini_override = None;
             }
-            let want_mini = if self.vm.expanded || self.vm.pinned || self.vm.toast.is_some() {
+            let want_mini = if self.vm.expanded || self.vm.pinned || self.vm.has_overlay() {
                 false
             } else {
                 match self.mini_override {
@@ -710,6 +719,10 @@ mod imp {
                 self.expanded_at = Instant::now();
                 self.vm.toast = None;
                 self.toast_until = None;
+                self.vm.tour_step = None;
+                if self.vm.update_banner.as_ref().is_some_and(|b| b.downloading.is_none()) {
+                    self.pending_update_banner = self.vm.update_banner.take();
+                }
                 self.vm.scroll_y = 0.0;
                 self.vm.tab_anim = 1.0;
                 self.keep_full_canvas = true;
@@ -736,6 +749,12 @@ mod imp {
                 unsafe { KillTimer(self.hwnd, TIMER_TRIM) };
                 self.renderer.invalidate_compact();
                 self.update_peek_state();
+                if self.vm.tour_step.is_none() && self.vm.update_banner.is_none() {
+                    if let Some(banner) = self.pending_update_banner.take() {
+                        self.vm.update_banner = Some(banner);
+                        self.renderer.invalidate_overlay();
+                    }
+                }
                 self.paint_frame();
                 self.last_anim = Instant::now();
                 self.ensure_anim_timer(true);
@@ -761,6 +780,9 @@ mod imp {
                 self.show_notice(format!("{sender} · {body}"));
                 return;
             }
+            if self.vm.tour_step.is_some() || self.vm.update_banner.is_some() {
+                return;
+            }
             self.vm.toast = Some(ToastState {
                 badge: badge.to_string(),
                 sender: sender.to_string(),
@@ -770,6 +792,39 @@ mod imp {
             self.toast_until = Some(Instant::now() + Duration::from_secs(5));
             self.ensure_anim_timer(true);
             self.paint();
+        }
+
+        fn start_auto_update_check(&self) {
+            let repo = self.vm.config.update_repo.clone();
+            let tx = self.bg_tx.clone();
+            let hwnd_raw = self.hwnd as usize;
+            let _ = std::thread::Builder::new()
+                .name("upd-auto".into())
+                .stack_size(128 * 1024)
+                .spawn(move || {
+                    let res = check_latest_release(&repo);
+                    let _ = tx.send(BgEvent::AutoUpdateChecked(res));
+                    unsafe { PostMessageW(hwnd_raw as HWND, WM_BG_EVENT, 0, 0) };
+                });
+        }
+
+        fn maybe_reveal_pending_update(&mut self) {
+            if self.vm.tour_step.is_none()
+                && self.vm.update_banner.is_none()
+                && !self.vm.expanded
+                && !self.hidden_for_fullscreen
+            {
+                if let Some(banner) = self.pending_update_banner.take() {
+                    self.vm.toast = None;
+                    self.toast_until = None;
+                    self.vm.peek_retracted = false;
+                    self.vm.update_banner = Some(banner);
+                    self.renderer.invalidate_overlay();
+                    self.last_anim = Instant::now();
+                    self.ensure_anim_timer(true);
+                    self.paint_frame();
+                }
+            }
         }
 
         fn show_hud(&mut self, hud: HudKind, duration_ms: u64) {
@@ -1228,8 +1283,44 @@ mod imp {
                         }
                         self.paint();
                     }
+                    BgEvent::AutoUpdateChecked(res) => {
+                        if let Ok(info) = res {
+                            {
+                                *self.app.last_update.lock().unwrap() = Some(info.clone());
+                            }
+                            if info.update_available {
+                                self.latest_release = Some(info.clone());
+                                self.vm.update_status = UpdateStatus::Available(info.clone());
+                                if !self.vm.config.silent
+                                    && self.vm.config.dismissed_update_version != info.latest_version
+                                    && self.vm.update_banner.is_none()
+                                {
+                                    let banner = UpdateBannerState {
+                                        version: info.latest_version,
+                                        current_version: info.current_version,
+                                        downloading: None,
+                                        can_install: info.asset_url.is_some(),
+                                    };
+                                    self.pending_update_banner = Some(banner);
+                                    self.maybe_reveal_pending_update();
+                                }
+                            } else {
+                                self.latest_release = None;
+                                if matches!(self.vm.update_status, UpdateStatus::Idle | UpdateStatus::Checking) {
+                                    self.vm.update_status = UpdateStatus::UpToDate;
+                                }
+                            }
+                            if self.vm.expanded {
+                                self.paint();
+                            }
+                        }
+                    }
                     BgEvent::UpdateProgress(pct) => {
                         self.vm.update_status = UpdateStatus::Downloading(pct);
+                        if let Some(ref mut banner) = self.vm.update_banner {
+                            banner.downloading = Some(pct);
+                            self.renderer.invalidate_overlay();
+                        }
                         self.paint();
                     }
                     BgEvent::UpdateFinished(res) => match res {
@@ -1237,6 +1328,7 @@ mod imp {
                             unsafe { PostQuitMessage(0) };
                         }
                         Err(e) => {
+                            self.vm.update_banner = None;
                             self.vm.update_status = UpdateStatus::Error(e);
                             self.paint();
                         }
@@ -1493,7 +1585,7 @@ mod imp {
             if !self.vm.expanded
                 && !self.vm.hovered_capsule
                 && !self.vm.pressed_capsule
-                && self.vm.toast.is_none()
+                && !self.vm.has_overlay()
                 && self.last_trim.elapsed() >= Duration::from_secs(6)
             {
                 self.last_trim = Instant::now();
@@ -1535,18 +1627,18 @@ mod imp {
             let ty = self.vm.target_y();
             let tr = if self.vm.expanded {
                 self.vm.expanded_size().2
-            } else if self.vm.toast.is_some() {
-                26.0
+            } else if self.vm.has_overlay() {
+                self.vm.overlay_size().2
             } else {
                 (th * 0.5).min(22.0)
             };
 
             let micro_move = !self.vm.expanded
-                && self.vm.toast.is_none()
+                && !self.vm.has_overlay()
                 && (th - self.vm.cur_h).abs() < 12.0
                 && (tw - self.vm.cur_w).abs() < 32.0;
             let compact_stretch = !self.vm.expanded
-                && self.vm.toast.is_none()
+                && !self.vm.has_overlay()
                 && (th - self.vm.cur_h).abs() < 12.0;
             let ((kw, dw), (kh, dh), (kr, dr), (ky, dy)) = if micro_move {
                 ((400.0f32, 33.6f32), (400.0, 33.6), (400.0, 33.6), (400.0, 33.6))
@@ -1556,7 +1648,7 @@ mod imp {
                 ((275.0, 24.8), (225.0, 24.0), (250.0, 27.8), (320.0, 33.0))
             } else if self.vm.expanded {
                 ((300.0, 28.5), (280.0, 27.5), (290.0, 29.0), (320.0, 33.0))
-            } else if self.vm.toast.is_some() {
+            } else if self.vm.has_overlay() {
                 ((300.0, 27.0), (265.0, 25.5), (280.0, 28.0), (320.0, 33.0))
             } else {
                 ((310.0, 33.2), (370.0, 36.2), (340.0, 34.8), (340.0, 34.8))
@@ -1644,7 +1736,7 @@ mod imp {
                 && !self.vm.expanded
                 && !self.vm.hovered_capsule
                 && !self.vm.pressed_capsule
-                && self.vm.toast.is_none()
+                && !self.vm.has_overlay()
             {
                 if self.vm.is_mini_compact() {
                     if self.keep_full_canvas {
@@ -1671,8 +1763,8 @@ mod imp {
             let ty = self.vm.target_y();
             let tr = if self.vm.expanded {
                 self.vm.expanded_size().2
-            } else if self.vm.toast.is_some() {
-                26.0
+            } else if self.vm.has_overlay() {
+                self.vm.overlay_size().2
             } else {
                 (th * 0.5).min(22.0)
             };
@@ -1703,7 +1795,7 @@ mod imp {
                 && (self.vm.expanded
                     || self.vm.hovered_capsule
                     || self.vm.pressed_capsule
-                    || self.vm.toast.is_some()
+                    || self.vm.has_overlay()
                     || self.vm.cur_h > LYRIC_PILL_H + 8.0
                     || self.keep_full_canvas);
             if full_canvas {
@@ -2442,6 +2534,10 @@ mod imp {
                     };
                     let name = info.asset_name.unwrap_or_else(|| "Luna-Land.exe".into());
                     self.vm.update_status = UpdateStatus::Downloading(0);
+                    if let Some(ref mut banner) = self.vm.update_banner {
+                        banner.downloading = Some(0);
+                        self.renderer.invalidate_overlay();
+                    }
                     let tx = self.bg_tx.clone();
                     let hwnd_raw = self.hwnd as usize;
                     let dir = self.app.directory.clone();
@@ -2459,10 +2555,70 @@ mod imp {
                     if let Some(info) = &self.latest_release {
                         let _ = shell_open(&info.release_url);
                     }
+                    self.vm.update_banner = None;
+                    self.ensure_anim_timer(true);
                 }
                 Action::OpenSupport => {
                     let _ = shell_open("https://sociabuzz.com/aezrayt/tribe");
                     return;
+                }
+                Action::StartTour => {
+                    if self.vm.expanded {
+                        self.vm.expanded = false;
+                        self.vm.pinned = false;
+                        self.vm.focused_field = None;
+                        self.set_keyboard_active(false);
+                    }
+                    self.vm.toast = None;
+                    self.toast_until = None;
+                    self.vm.peek_retracted = false;
+                    self.vm.tour_step = Some(0);
+                    self.renderer.invalidate_overlay();
+                    self.last_anim = Instant::now();
+                    self.ensure_anim_timer(true);
+                }
+                Action::TourNext => {
+                    if let Some(step) = self.vm.tour_step {
+                        if step < 4 {
+                            self.vm.tour_step = Some(step + 1);
+                            self.renderer.invalidate_overlay();
+                            self.last_anim = Instant::now();
+                            self.ensure_anim_timer(true);
+                        } else {
+                            self.vm.tour_step = None;
+                            self.vm.config.onboarded = true;
+                            self.save_config();
+                            self.maybe_reveal_pending_update();
+                            self.last_anim = Instant::now();
+                            self.ensure_anim_timer(true);
+                        }
+                    }
+                }
+                Action::TourPrev => {
+                    if let Some(step) = self.vm.tour_step {
+                        if step > 1 {
+                            self.vm.tour_step = Some(step - 1);
+                            self.renderer.invalidate_overlay();
+                            self.last_anim = Instant::now();
+                            self.ensure_anim_timer(true);
+                        }
+                    }
+                }
+                Action::TourSkip | Action::TourFinish => {
+                    self.vm.tour_step = None;
+                    self.vm.config.onboarded = true;
+                    self.save_config();
+                    self.maybe_reveal_pending_update();
+                    self.last_anim = Instant::now();
+                    self.ensure_anim_timer(true);
+                }
+                Action::DismissUpdateBanner => {
+                    if let Some(banner) = self.vm.update_banner.take() {
+                        self.vm.config.dismissed_update_version = banner.version;
+                        self.save_config();
+                    }
+                    self.last_anim = Instant::now();
+                    self.ensure_anim_timer(true);
                 }
                 Action::ImportJson => {
                     self.dialog_open = true;
@@ -2535,6 +2691,7 @@ mod imp {
                 add(5, if en { "Switch Language (EN / ID)" } else { "Ganti Bahasa (ID / EN)" }, false);
                 AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
                 add(6, if en { "Check for Updates…" } else { "Cek Update…" }, false);
+                add(12, if en { "Island Tour" } else { "Panduan Island" }, false);
                 add(11, if en { "Support Developer (Trakteer)" } else { "Trakteer Developer" }, false);
                 AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
                 add(7, if en { "Quit Luna Land" } else { "Keluar Luna Land" }, false);
@@ -2576,6 +2733,7 @@ mod imp {
                         self.vm.pinned = true;
                         self.handle_action(Action::CheckUpdate);
                     }
+                    12 => self.handle_action(Action::StartTour),
                     11 => self.handle_action(Action::OpenSupport),
                     7 => self.handle_action(Action::Quit),
                     _ => {}
@@ -2672,7 +2830,7 @@ mod imp {
                         KillTimer(hwnd, TIMER_COLLAPSE);
                         KillTimer(hwnd, TIMER_TRIM);
                     }
-                    if !host.vm.expanded && host.vm.toast.is_none() {
+                    if !host.vm.expanded && !host.vm.has_overlay() {
                         if newly_hovered {
                             if host.vm.is_mini_compact() || !host.vm.has_compact_activity() {
                                 host.renderer.invalidate_compact();
@@ -2693,7 +2851,11 @@ mod imp {
                             .rposition(|h| lx >= h.x && lx <= h.x + h.w && ly >= h.y && ly <= h.y + h.h);
                         if cur_hit != host.last_hovered_hit {
                             host.last_hovered_hit = cur_hit;
-                            host.renderer.invalidate_expanded();
+                            if host.vm.expanded {
+                                host.renderer.invalidate_expanded();
+                            } else {
+                                host.renderer.invalidate_overlay();
+                            }
                             host.paint_frame();
                         }
                     }
@@ -2722,14 +2884,18 @@ mod imp {
                 unsafe { KillTimer(hwnd, TIMER_HOVER_EXPAND) };
                 if host.vm.expanded && !host.vm.pinned && !host.dialog_open && host.vm.focused_field.is_none() {
                     unsafe { SetTimer(hwnd, TIMER_COLLAPSE, 260, None) };
-                } else if !host.vm.expanded {
+                } else if !host.vm.expanded && !host.vm.has_overlay() {
                     if host.vm.is_mini_compact() || !host.vm.has_compact_activity() {
                         host.renderer.invalidate_compact();
                     }
                     host.last_anim = Instant::now();
                     host.ensure_anim_timer(true);
                 } else if host.is_spring_settled() {
-                    host.renderer.invalidate_expanded();
+                    if host.vm.expanded {
+                        host.renderer.invalidate_expanded();
+                    } else {
+                        host.renderer.invalidate_overlay();
+                    }
                     host.paint_frame();
                 }
                 return 0;
@@ -2756,7 +2922,7 @@ mod imp {
                     return 0;
                 }
                 host.last_click = Some((now, cur.x, cur.y));
-                if !host.vm.expanded && host.is_inside_capsule(lx, ly) {
+                if !host.vm.expanded && !host.vm.has_overlay() && host.is_inside_capsule(lx, ly) {
                     host.vm.pressed_capsule = true;
                     host.last_anim = Instant::now();
                     host.ensure_anim_timer(true);
@@ -2794,7 +2960,8 @@ mod imp {
                     return 0;
                 }
                 if !host.vm.expanded && (was_pressed || host.is_inside_capsule(lx, ly)) {
-                    if host.vm.toast.is_some() {
+                    if host.vm.tour_step.is_some() || host.vm.update_banner.is_some() {
+                    } else if host.vm.toast.is_some() {
                         host.vm.toast = None;
                         host.toast_until = None;
                         host.set_expanded(true);
@@ -2876,6 +3043,10 @@ mod imp {
                         host.vm.focused_field = None;
                         host.set_keyboard_active(false);
                         host.paint();
+                    } else if host.vm.tour_step.is_some() {
+                        host.handle_action(Action::TourSkip);
+                    } else if host.vm.update_banner.as_ref().is_some_and(|b| b.downloading.is_none()) {
+                        host.handle_action(Action::DismissUpdateBanner);
                     } else if host.vm.expanded {
                         host.set_expanded(false);
                     }
@@ -2956,16 +3127,35 @@ mod imp {
                         if host.vm.hovered_capsule
                             && !host.vm.expanded
                             && !host.vm.is_mini_compact()
-                            && host.vm.toast.is_none()
+                            && !host.vm.has_overlay()
                         {
                             host.set_expanded(true);
                         }
                     }
                     TIMER_SINGLE_CLICK => {
                         unsafe { KillTimer(hwnd, TIMER_SINGLE_CLICK) };
-                        if !host.vm.expanded {
+                        if !host.vm.expanded && !host.vm.has_overlay() {
                             host.set_expanded(true);
                         }
+                    }
+                    TIMER_TOUR_START => {
+                        unsafe { KillTimer(hwnd, TIMER_TOUR_START) };
+                        if !host.vm.config.onboarded
+                            && !host.vm.expanded
+                            && !host.hidden_for_fullscreen
+                            && host.vm.tour_step.is_none()
+                        {
+                            host.vm.peek_retracted = false;
+                            host.vm.tour_step = Some(0);
+                            host.renderer.invalidate_overlay();
+                            host.last_anim = Instant::now();
+                            host.ensure_anim_timer(true);
+                            host.paint_frame();
+                        }
+                    }
+                    TIMER_AUTO_UPDATE => {
+                        unsafe { SetTimer(hwnd, TIMER_AUTO_UPDATE, 21_600_000, None) };
+                        host.start_auto_update_check();
                     }
                     TIMER_COLLAPSE => {
                         unsafe { KillTimer(hwnd, TIMER_COLLAPSE) };
@@ -2979,7 +3169,7 @@ mod imp {
                         if !host.vm.expanded
                             && !host.vm.hovered_capsule
                             && !host.vm.pressed_capsule
-                            && host.vm.toast.is_none()
+                            && !host.vm.has_overlay()
                             && host.is_spring_settled()
                         {
                             host.keep_full_canvas = false;
@@ -3396,6 +3586,36 @@ pub fn render_preview_suite(out_dir: &std::path::Path) -> std::io::Result<()> {
         repo: "fibzzyy/luna-land".into(),
     });
     save_shot(&mut renderer, &vm, &mut hits, "06-expanded-settings-update.png")?;
+
+    vm.expanded = false;
+    vm.tour_step = Some(0);
+    let (ow, oh, or) = vm.overlay_size();
+    vm.cur_w = ow;
+    vm.cur_h = oh;
+    vm.cur_r = or;
+    save_shot(&mut renderer, &vm, &mut hits, "06c-tour-welcome.png")?;
+
+    vm.tour_step = Some(2);
+    let (ow, oh, or) = vm.overlay_size();
+    vm.cur_w = ow;
+    vm.cur_h = oh;
+    vm.cur_r = or;
+    save_shot(&mut renderer, &vm, &mut hits, "06d-tour-step.png")?;
+
+    vm.tour_step = None;
+    vm.update_banner = Some(crate::island_ui::UpdateBannerState {
+        version: "0.2.2".into(),
+        current_version: "0.2.1".into(),
+        downloading: None,
+        can_install: true,
+    });
+    let (ow, oh, or) = vm.overlay_size();
+    vm.cur_w = ow;
+    vm.cur_h = oh;
+    vm.cur_r = or;
+    save_shot(&mut renderer, &vm, &mut hits, "06e-update-banner.png")?;
+
+    vm.update_banner = None;
     crate::app_win::render_app_previews(out_dir)?;
 
     Ok(())

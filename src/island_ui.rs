@@ -117,6 +117,12 @@ pub enum Action {
     InstallUpdate,
     OpenReleasePage,
     OpenSupport,
+    StartTour,
+    TourNext,
+    TourPrev,
+    TourSkip,
+    TourFinish,
+    DismissUpdateBanner,
     ImportJson,
     ExportJson,
     Quit,
@@ -191,6 +197,14 @@ pub struct ToastState {
     pub copy_text: String,
 }
 
+#[derive(Clone, Debug)]
+pub struct UpdateBannerState {
+    pub version: String,
+    pub current_version: String,
+    pub downloading: Option<u8>,
+    pub can_install: bool,
+}
+
 #[derive(Clone, Debug, Default)]
 pub enum UpdateStatus {
     #[default]
@@ -221,6 +235,8 @@ pub struct IslandViewModel {
     pub tab_anim: f32,
 
     pub toast: Option<ToastState>,
+    pub tour_step: Option<u8>,
+    pub update_banner: Option<UpdateBannerState>,
     pub hud: Option<HudKind>,
     pub agent_activity: Option<AgentActivity>,
     pub notice: Option<String>,
@@ -303,6 +319,8 @@ impl IslandViewModel {
             content_alpha: 0.0,
             tab_anim: 1.0,
             toast: None,
+            tour_step: None,
+            update_banner: None,
             hud: None,
             agent_activity: None,
             notice: None,
@@ -384,8 +402,26 @@ impl IslandViewModel {
         }
     }
 
+    pub fn has_overlay(&self) -> bool {
+        self.tour_step.is_some() || self.update_banner.is_some() || self.toast.is_some()
+    }
+
+    pub fn overlay_size(&self) -> (f32, f32, f32) {
+        if let Some(step) = self.tour_step {
+            if step == 0 {
+                (436.0, 122.0, 34.0)
+            } else {
+                (444.0, 146.0, 34.0)
+            }
+        } else if self.update_banner.is_some() {
+            (428.0, 110.0, 32.0)
+        } else {
+            (TOAST_W, TOAST_H, 26.0)
+        }
+    }
+
     pub fn is_mini_compact(&self) -> bool {
-        self.peek_retracted && !self.expanded && self.toast.is_none() && self.hud.is_none()
+        self.peek_retracted && !self.expanded && !self.has_overlay() && self.hud.is_none()
     }
 
     pub fn target_y(&self) -> f32 {
@@ -437,8 +473,9 @@ impl IslandViewModel {
         if self.expanded {
             let (w, h, _) = self.expanded_size();
             (w, h)
-        } else if self.toast.is_some() {
-            (TOAST_W, TOAST_H)
+        } else if self.has_overlay() {
+            let (w, h, _) = self.overlay_size();
+            (w, h)
         } else {
             let (bw, bh) = self.compact_base_size();
             if self.is_mini_compact() {
@@ -703,6 +740,10 @@ impl IslandRenderer {
         self.expanded_dirty = true;
     }
 
+    pub fn invalidate_overlay(&mut self) {
+        self.toast_dirty = true;
+    }
+
     pub fn reset_dirty_rect(&mut self) {
         self.prev_dirty_px = None;
     }
@@ -803,7 +844,8 @@ impl IslandRenderer {
         } else {
             ((ch - base_h) / (exp_h - base_h).max(1.0)).clamp(0.0, 1.0)
         };
-        let show_toast = vm.toast.is_some();
+        let show_toast = !vm.expanded && vm.has_overlay();
+        let (ov_w, ov_h, _) = vm.overlay_size();
 
         let (cache_cw_log, cache_ch_log) = if !vm.expanded && !show_toast && morph == 0.0 {
             (cw.max(48.0), ch.max(9.0))
@@ -814,7 +856,13 @@ impl IslandRenderer {
         let need_ch = ((cache_ch_log * s).round() as u32).max(8);
 
         if show_toast {
-            if self.toast_dirty || self.toast_cache.as_ref().is_none_or(|c| (c.dpi - s).abs() > 0.01) {
+            let need_ow = ((ov_w * s).round() as u32).max(16);
+            let need_oh = ((ov_h * s).round() as u32).max(16);
+            if self.toast_dirty
+                || self.toast_cache.as_ref().is_none_or(|c| {
+                    (c.dpi - s).abs() > 0.01 || c.w != need_ow || c.h != need_oh
+                })
+            {
                 self.rebuild_toast_cache(vm, s, cx, cy);
             }
         } else if morph < 0.48 {
@@ -988,7 +1036,7 @@ impl IslandRenderer {
         }
 
         if show_toast {
-            let t_prog = ((ch - IDLE_H) / (TOAST_H - IDLE_H)).clamp(0.0, 1.0);
+            let t_prog = ((ch - IDLE_H) / (ov_h - IDLE_H).max(1.0)).clamp(0.0, 1.0);
             let ta = smoothstep(0.18, 0.78, t_prog);
             if ta > 0.02 {
                 if let Some(ref layer) = self.toast_cache {
@@ -1086,19 +1134,26 @@ impl IslandRenderer {
     }
 
     fn rebuild_toast_cache(&mut self, vm: &IslandViewModel, s: f32, cx: f32, cy: f32) {
-        let Some(ref toast) = vm.toast else {
+        if !vm.has_overlay() {
             self.toast_cache = None;
             self.toast_hits.clear();
             self.toast_dirty = false;
             return;
-        };
-        let pw = ((TOAST_W * s).round() as u32).max(16);
-        let ph = ((TOAST_H * s).round() as u32).max(16);
-        let mut pm = Pixmap::new(pw, ph).expect("toast pixmap");
+        }
+        let (ow, oh, _) = vm.overlay_size();
+        let pw = ((ow * s).round() as u32).max(16);
+        let ph = ((oh * s).round() as u32).max(16);
+        let mut pm = Pixmap::new(pw, ph).expect("overlay pixmap");
         self.local_hover = vm.hover_pos.map(|(mx, my)| (mx - cx, my - cy));
         let mut hits = std::mem::take(&mut self.toast_hits);
         hits.clear();
-        self.draw_toast(&mut pm, s, vm, toast, 0.0, 0.0, TOAST_W, TOAST_H, &mut hits);
+        if let Some(step) = vm.tour_step {
+            self.draw_tour_overlay(&mut pm, s, vm, step, 0.0, 0.0, ow, oh, &mut hits);
+        } else if let Some(ref upd) = vm.update_banner {
+            self.draw_update_banner(&mut pm, s, vm, upd, 0.0, 0.0, ow, oh, &mut hits);
+        } else if let Some(ref toast) = vm.toast {
+            self.draw_toast(&mut pm, s, vm, toast, 0.0, 0.0, ow, oh, &mut hits);
+        }
         self.toast_hits = hits;
         self.toast_cache = Some(rgba_pixmap_to_bgra(pm, s));
         self.toast_dirty = false;
@@ -1548,6 +1603,497 @@ impl IslandRenderer {
             let txt = format!("CPU {}%  ·  RAM {}%", vm.sys.cpu_pct, vm.sys.ram_pct);
             self.draw_text_tracked(pm, s, &txt, x + 14.0, cy, w - 28.0, 11.8, FontWeight::Medium, 0.0, C_PURE_WHITE, Align::Center);
         }
+    }
+
+    fn draw_mark(&self, pm: &mut Pixmap, s: f32, x: f32, y: f32, size: f32) {
+        self.blit_rgba(
+            pm,
+            s,
+            &self.mark_rgba.2,
+            self.mark_rgba.0,
+            self.mark_rgba.1,
+            x,
+            y,
+            size,
+            size,
+            0.96,
+            0.0,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_tour_overlay(
+        &mut self,
+        pm: &mut Pixmap,
+        s: f32,
+        vm: &IslandViewModel,
+        step: u8,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        hits: &mut Vec<HitTarget>,
+    ) {
+        let en = vm.config.is_en();
+        if step == 0 {
+            self.fill_circle(pm, s, x + 38.0, y + 38.0, 18.0, C_SURFACE);
+            self.draw_mark(pm, s, x + 27.0, y + 27.0, 22.0);
+
+            let title = if en {
+                "Welcome to Luna Land"
+            } else {
+                "Selamat datang di Luna Land"
+            };
+            let sub = if en {
+                "Take a quick 30-second tour, or jump right in?"
+            } else {
+                "Mau lihat panduan singkat, atau langsung pakai?"
+            };
+            self.draw_text_tracked(
+                pm,
+                s,
+                title,
+                x + 66.0,
+                y + 28.0,
+                w - 86.0,
+                13.8,
+                FontWeight::Bold,
+                -0.015,
+                C_PURE_WHITE,
+                Align::Left,
+            );
+            self.draw_text_tracked(
+                pm,
+                s,
+                sub,
+                x + 66.0,
+                y + 49.0,
+                w - 86.0,
+                11.8,
+                FontWeight::Regular,
+                0.0,
+                C_SECONDARY,
+                Align::Left,
+            );
+
+            self.fill_rect(pm, s, x + 20.0, y + 72.0, w - 40.0, 1.0, C_HAIRLINE);
+
+            let ver = format!("v{APP_VERSION}");
+            self.draw_text_tracked(
+                pm,
+                s,
+                &ver,
+                x + 22.0,
+                y + 96.0,
+                90.0,
+                11.2,
+                FontWeight::Medium,
+                0.0,
+                C_MUTED,
+                Align::Left,
+            );
+
+            let start_w = if en { 104.0 } else { 116.0 };
+            let skip_w = if en { 68.0 } else { 76.0 };
+            let btn_y = y + 82.0;
+            let start_x = x + w - 20.0 - start_w;
+            let skip_x = start_x - 8.0 - skip_w;
+
+            self.draw_pill_btn(
+                pm,
+                s,
+                vm,
+                skip_x,
+                btn_y,
+                skip_w,
+                28.0,
+                if en { "Skip" } else { "Lewati" },
+                false,
+                false,
+                Action::TourSkip,
+                hits,
+            );
+            self.draw_pill_btn(
+                pm,
+                s,
+                vm,
+                start_x,
+                btn_y,
+                start_w,
+                28.0,
+                if en { "Start Tour" } else { "Ikut Panduan" },
+                true,
+                false,
+                Action::TourNext,
+                hits,
+            );
+            return;
+        }
+
+        let clamped = step.clamp(1, 4);
+        let (icon, title, line1, line2) = match (clamped, en) {
+            (1, false) => (
+                "spark",
+                "Hover & Mode Mini",
+                "Arahkan kursor ke kapsul untuk membuka semua panel.",
+                "Klik 2x kapsul jadi mode mini agar tab browser tetap aman.",
+            ),
+            (1, true) => (
+                "spark",
+                "Hover & Mini Mode",
+                "Hover over the pill anytime to open all panels.",
+                "Double-click to shrink into mini mode above browser tabs.",
+            ),
+            (2, false) => (
+                "music",
+                "Lirik Berjalan Otomatis",
+                "Putar lagu di Spotify, YouTube, atau Apple Music.",
+                "Lirik muncul halus di kapsul, klik untuk geser timing 0,2s.",
+            ),
+            (2, true) => (
+                "music",
+                "Live Synced Lyrics",
+                "Play any song on Spotify, YouTube, or Apple Music.",
+                "Synced lyrics appear in the pill with 0.2s timing controls.",
+            ),
+            (3, false) => (
+                "transfer",
+                "Transfer File HP Offline",
+                "Buka tab Kirim lalu scan QR kamera HP untuk kirim file 4 GB.",
+                "Bekerja lewat Wi-Fi lokal atau Direct Offline tanpa internet.",
+            ),
+            (3, true) => (
+                "transfer",
+                "Offline Phone Transfer",
+                "Open Transfer and scan the QR code to send files up to 4 GB.",
+                "Works over local Wi-Fi or Direct Offline with zero internet.",
+            ),
+            (_, false) => (
+                "controls",
+                "HUD Eksklusif & Siap Pakai",
+                "Volume, kecerahan, dan charger tampil langsung di kapsul.",
+                "Klik kanan kapsul kapan saja untuk Pengaturan atau Update.",
+            ),
+            (_, true) => (
+                "controls",
+                "Exclusive HUD & Ready",
+                "Volume, brightness, and charger alerts live in the pill.",
+                "Right-click the pill anytime for Settings or Updates.",
+            ),
+        };
+
+        self.fill_circle(pm, s, x + 36.0, y + 30.0, 15.0, C_SURFACE);
+        self.draw_icon(pm, s, icon, x + 36.0, y + 30.0, 13.0, C_PURE_WHITE);
+        self.draw_text_tracked(
+            pm,
+            s,
+            title,
+            x + 60.0,
+            y + 30.0,
+            w - 120.0,
+            13.6,
+            FontWeight::Bold,
+            -0.015,
+            C_PURE_WHITE,
+            Align::Left,
+        );
+        let step_lbl = format!("{clamped} / 4");
+        self.draw_text_tracked(
+            pm,
+            s,
+            &step_lbl,
+            x + w - 66.0,
+            y + 30.0,
+            46.0,
+            11.4,
+            FontWeight::Medium,
+            0.0,
+            C_MUTED,
+            Align::Right,
+        );
+
+        self.draw_text_tracked(
+            pm,
+            s,
+            line1,
+            x + 22.0,
+            y + 59.0,
+            w - 44.0,
+            11.8,
+            FontWeight::Regular,
+            0.0,
+            (255, 255, 255, 222),
+            Align::Left,
+        );
+        self.draw_text_tracked(
+            pm,
+            s,
+            line2,
+            x + 22.0,
+            y + 77.0,
+            w - 44.0,
+            11.8,
+            FontWeight::Regular,
+            0.0,
+            C_SECONDARY,
+            Align::Left,
+        );
+
+        self.fill_rect(pm, s, x + 20.0, y + 96.0, w - 40.0, 1.0, C_HAIRLINE);
+
+        let btn_y = y + 106.0;
+        for i in 1..=4u8 {
+            let dot_x = x + 26.0 + (i - 1) as f32 * 11.0;
+            let dot_col = if i == clamped {
+                C_PURE_WHITE
+            } else {
+                (255, 255, 255, 58)
+            };
+            self.fill_circle(pm, s, dot_x, btn_y + 14.0, if i == clamped { 3.2 } else { 2.4 }, dot_col);
+        }
+
+        if clamped < 4 {
+            let next_w = if en { 76.0 } else { 82.0 };
+            let next_x = x + w - 20.0 - next_w;
+            self.draw_pill_btn(
+                pm,
+                s,
+                vm,
+                next_x,
+                btn_y,
+                next_w,
+                28.0,
+                if en { "Next" } else { "Lanjut" },
+                true,
+                false,
+                Action::TourNext,
+                hits,
+            );
+            let mut right_edge = next_x - 8.0;
+            if clamped > 1 {
+                let prev_w = if en { 66.0 } else { 78.0 };
+                let prev_x = right_edge - prev_w;
+                self.draw_pill_btn(
+                    pm,
+                    s,
+                    vm,
+                    prev_x,
+                    btn_y,
+                    prev_w,
+                    28.0,
+                    if en { "Back" } else { "Kembali" },
+                    false,
+                    false,
+                    Action::TourPrev,
+                    hits,
+                );
+                right_edge = prev_x - 8.0;
+            }
+            let skip_w = if en { 58.0 } else { 68.0 };
+            let skip_x = right_edge - skip_w;
+            self.draw_pill_btn(
+                pm,
+                s,
+                vm,
+                skip_x,
+                btn_y,
+                skip_w,
+                28.0,
+                if en { "Skip" } else { "Lewati" },
+                false,
+                false,
+                Action::TourSkip,
+                hits,
+            );
+        } else {
+            let done_w = if en { 108.0 } else { 108.0 };
+            let done_x = x + w - 20.0 - done_w;
+            let prev_w = if en { 66.0 } else { 78.0 };
+            let prev_x = done_x - 8.0 - prev_w;
+            self.draw_pill_btn(
+                pm,
+                s,
+                vm,
+                prev_x,
+                btn_y,
+                prev_w,
+                28.0,
+                if en { "Back" } else { "Kembali" },
+                false,
+                false,
+                Action::TourPrev,
+                hits,
+            );
+            self.draw_pill_btn(
+                pm,
+                s,
+                vm,
+                done_x,
+                btn_y,
+                done_w,
+                28.0,
+                if en { "Get Started" } else { "Mulai Pakai" },
+                true,
+                false,
+                Action::TourFinish,
+                hits,
+            );
+        }
+        let _ = h;
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_update_banner(
+        &mut self,
+        pm: &mut Pixmap,
+        s: f32,
+        vm: &IslandViewModel,
+        upd: &UpdateBannerState,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        hits: &mut Vec<HitTarget>,
+    ) {
+        let en = vm.config.is_en();
+        self.fill_circle(pm, s, x + 38.0, y + 36.0, 18.0, C_SURFACE);
+        self.draw_mark(pm, s, x + 27.0, y + 25.0, 22.0);
+        self.fill_circle(pm, s, x + 51.0, y + 23.0, 4.2, C_BLUE);
+
+        if let Some(pct) = upd.downloading {
+            let title = if en {
+                format!("Updating to v{}… {}%", upd.version, pct)
+            } else {
+                format!("Mengunduh v{}… {}%", upd.version, pct)
+            };
+            self.draw_text_tracked(
+                pm,
+                s,
+                &title,
+                x + 66.0,
+                y + 28.0,
+                w - 86.0,
+                13.4,
+                FontWeight::Bold,
+                -0.015,
+                C_PURE_WHITE,
+                Align::Left,
+            );
+            let bar_x = x + 66.0;
+            let bar_y = y + 48.0;
+            let bar_w = w - 88.0;
+            self.fill_rounded(pm, s, bar_x, bar_y, bar_w, 5.5, 2.75, C_SURFACE);
+            let fill_w = (bar_w * (pct as f32 / 100.0)).max(8.0);
+            self.fill_rounded(pm, s, bar_x, bar_y, fill_w, 5.5, 2.75, C_BLUE);
+
+            let note = if en {
+                "Luna Land will relaunch automatically once installed."
+            } else {
+                "Luna Land akan restart otomatis setelah selesai."
+            };
+            self.draw_text_tracked(
+                pm,
+                s,
+                note,
+                x + 22.0,
+                y + 84.0,
+                w - 44.0,
+                11.4,
+                FontWeight::Regular,
+                0.0,
+                C_SECONDARY,
+                Align::Left,
+            );
+            let _ = h;
+            return;
+        }
+
+        let title = if en {
+            format!("Update Available  v{}", upd.version)
+        } else {
+            format!("Update Tersedia  v{}", upd.version)
+        };
+        let sub = if en {
+            format!("Ready to install (current v{})", upd.current_version)
+        } else {
+            format!("Versi baru siap dipasang (saat ini v{})", upd.current_version)
+        };
+        self.draw_text_tracked(
+            pm,
+            s,
+            &title,
+            x + 66.0,
+            y + 26.0,
+            w - 86.0,
+            13.6,
+            FontWeight::Bold,
+            -0.015,
+            C_PURE_WHITE,
+            Align::Left,
+        );
+        self.draw_text_tracked(
+            pm,
+            s,
+            &sub,
+            x + 66.0,
+            y + 46.0,
+            w - 86.0,
+            11.6,
+            FontWeight::Regular,
+            0.0,
+            C_SECONDARY,
+            Align::Left,
+        );
+
+        self.fill_rect(pm, s, x + 20.0, y + 63.0, w - 40.0, 1.0, C_HAIRLINE);
+
+        let btn_y = y + 72.0;
+        let act_btn = if upd.can_install {
+            Action::InstallUpdate
+        } else {
+            Action::OpenReleasePage
+        };
+        let upd_lbl = if upd.can_install {
+            if en { "Update Now" } else { "Update Sekarang" }
+        } else if en {
+            "Open Release"
+        } else {
+            "Buka Rilis"
+        };
+        let upd_w = if en { 112.0 } else { 128.0 };
+        let later_w = if en { 66.0 } else { 68.0 };
+        let upd_x = x + w - 20.0 - upd_w;
+        let later_x = upd_x - 8.0 - later_w;
+
+        self.draw_pill_btn(
+            pm,
+            s,
+            vm,
+            later_x,
+            btn_y,
+            later_w,
+            27.0,
+            if en { "Later" } else { "Nanti" },
+            false,
+            false,
+            Action::DismissUpdateBanner,
+            hits,
+        );
+        self.draw_pill_btn(
+            pm,
+            s,
+            vm,
+            upd_x,
+            btn_y,
+            upd_w,
+            27.0,
+            upd_lbl,
+            true,
+            false,
+            act_btn,
+            hits,
+        );
+        let _ = h;
     }
 
     fn draw_toast(
@@ -2943,8 +3489,9 @@ impl IslandRenderer {
         let fy = y + h - 22.0;
         let f_cy = fy + 10.0;
         let mut lx = x + 2.0;
-        let links: [(&str, Action); 4] = [
+        let links: [(&str, Action); 5] = [
             (if en { "Open App" } else { "Buka App" }, Action::OpenWebApp),
+            (if en { "Tour" } else { "Panduan" }, Action::StartTour),
             (if en { "Import" } else { "Impor" }, Action::ImportJson),
             (if en { "Export" } else { "Ekspor" }, Action::ExportJson),
             (if en { "Support" } else { "Trakteer" }, Action::OpenSupport),

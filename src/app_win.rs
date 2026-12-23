@@ -1779,7 +1779,7 @@ mod host {
     fn run_app_window(app: Shared) {
         let cfg = app.config.lock().unwrap().clone();
         let autostart = cfg.auto_start;
-        let guide_step = if cfg.onboarded { None } else { Some(0) };
+        let guide_step = None;
         let (bg_tx, bg_rx) = mpsc::channel();
         let addresses: Vec<String> = app.addresses.iter().map(|a| a.to_string()).collect();
         let selected_ip = app.preferred.map(|a| a.to_string()).or_else(|| addresses.first().cloned());
