@@ -87,8 +87,8 @@ mod imp {
         is_fullscreen_app_active, is_top_edge_covered, local_time, lock_workstation,
         memory_metrics, pick_open_files, pick_save_file, ping_host, restart_system,
         sample_system_stats, send_snip_hotkey, send_vk, set_autostart_enabled, shell_open,
-        shutdown_system, sleep_system, suppress_legacy_osd_window, suppress_osd_hwnd,
-        trim_working_set, wide,
+        shutdown_system, sleep_system, start_file_drag_out, suppress_legacy_osd_window,
+        suppress_osd_hwnd, trim_working_set, wide,
     };
 
     const TIMER_SECOND: usize = 2;
@@ -255,6 +255,7 @@ mod imp {
         ignore_next_lbuttonup: bool,
         expanded_at: Instant,
         last_click: Option<(Instant, i32, i32)>,
+        pending_file_drag: Option<(String, String, f32, f32)>,
     }
 
     pub fn notify_agent_ipc() {
@@ -373,6 +374,7 @@ mod imp {
             ignore_next_lbuttonup: false,
             expanded_at: Instant::now(),
             last_click: None,
+            pending_file_drag: None,
         });
 
         host.sync_library_from_shared(false);
@@ -2857,6 +2859,22 @@ mod imp {
                 let py = ((lparam >> 16) & 0xFFFF) as i16 as f32;
                 let lx = px / host.dpi_scale;
                 let ly = py / host.dpi_scale;
+                if let Some((ref id, ref name, sx, sy)) = host.pending_file_drag {
+                    if (wparam & 0x0001) == 0 {
+                        host.pending_file_drag = None;
+                    } else if (lx - sx).hypot(ly - sy) >= 6.0 {
+                        let (drag_id, drag_name) = (id.clone(), name.clone());
+                        host.pending_file_drag = None;
+                        if let Ok(path) = materialize_named_file(&host.app.directory, &drag_id, &drag_name) {
+                            host.dialog_open = true;
+                            unsafe { KillTimer(hwnd, TIMER_COLLAPSE) };
+                            let _ = start_file_drag_out(hwnd, &path);
+                            host.dialog_open = false;
+                            host.last_click = None;
+                        }
+                        return 0;
+                    }
+                }
                 let inside = host.is_inside_capsule(lx, ly);
                 host.vm.hover_pos = Some((lx, ly));
 
@@ -2960,7 +2978,19 @@ mod imp {
                     return 0;
                 }
                 host.last_click = Some((now, cur.x, cur.y));
-                if !host.vm.expanded && !host.vm.has_overlay() && host.is_inside_capsule(lx, ly) {
+                host.pending_file_drag = None;
+                if host.vm.expanded {
+                    if let Some(hit) = host
+                        .hits
+                        .iter()
+                        .rev()
+                        .find(|h| lx >= h.x && lx <= h.x + h.w && ly >= h.y && ly <= h.y + h.h)
+                    {
+                        if let Action::OpenFile(ref id, ref name) = hit.action {
+                            host.pending_file_drag = Some((id.clone(), name.clone(), lx, ly));
+                        }
+                    }
+                } else if !host.vm.has_overlay() && host.is_inside_capsule(lx, ly) {
                     host.vm.pressed_capsule = true;
                     host.last_anim = Instant::now();
                     host.ensure_anim_timer(true);
@@ -2976,6 +3006,7 @@ mod imp {
                 return 0;
             }
             WM_LBUTTONUP => {
+                host.pending_file_drag = None;
                 let was_pressed = host.vm.pressed_capsule;
                 host.vm.pressed_capsule = false;
                 if host.ignore_next_lbuttonup {

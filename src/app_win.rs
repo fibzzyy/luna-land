@@ -18,7 +18,8 @@ use crate::updater::{
 };
 use crate::win_system::{
     MemoryMetrics, clipboard_get_text, clipboard_set_files, clipboard_set_text, memory_metrics,
-    pick_open_files, pick_save_file, set_autostart_enabled, shell_open, trim_working_set,
+    pick_open_files, pick_save_file, set_autostart_enabled, shell_open, start_file_drag_out,
+    trim_working_set,
 };
 use crate::win_wifidirect::DirectApInfo;
 
@@ -922,7 +923,7 @@ impl AppRenderer {
             self.draw_text(
                 pm,
                 s,
-                if en { "Click a file to open, or Copy then press Ctrl+V in any app." } else { "Klik file untuk membuka, atau klik Salin lalu Ctrl+V di aplikasi lain." },
+                if en { "Drag files in or out, click to open, or Copy + Ctrl+V." } else { "Seret file masuk/keluar, klik buka, atau Salin + Ctrl+V." },
                 rx_in,
                 by + bh - 20.0,
                 rw_in,
@@ -1753,7 +1754,8 @@ mod host {
         RegisterClassExW, SM_CXSCREEN, SM_CYSCREEN, SW_RESTORE, SW_SHOW, SetCursor,
         SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow,
         TranslateMessage, WM_APP, WM_CHAR, WM_CLOSE, WM_DESTROY, WM_DPICHANGED, WM_DROPFILES,
-        WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT,
+        WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL,
+        WM_PAINT,
         WM_SETCURSOR, WM_TIMER, WNDCLASSEXW, WS_CAPTION, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_SYSMENU,
     };
     use windows_sys::w;
@@ -1773,6 +1775,7 @@ mod host {
         bg_tx: Sender<BgMsg>,
         bg_rx: Receiver<BgMsg>,
         toast_ticks: u8,
+        pending_drag: Option<(String, String, f32, f32)>,
     }
 
     pub fn open_or_focus(app: Shared) {
@@ -1841,6 +1844,7 @@ mod host {
             bg_tx,
             bg_rx,
             toast_ticks: 0,
+            pending_drag: None,
         });
         st.sync_state();
 
@@ -2393,11 +2397,40 @@ mod host {
             WM_MOUSEMOVE => {
                 let lx = ((lparam & 0xFFFF) as i16 as f32) / st.dpi;
                 let ly = (((lparam >> 16) & 0xFFFF) as i16 as f32) / st.dpi;
+                if let Some((ref id, ref name, sx, sy)) = st.pending_drag {
+                    if (wparam & 0x0001) == 0 {
+                        st.pending_drag = None;
+                    } else if (lx - sx).hypot(ly - sy) >= 6.0 {
+                        let (drag_id, drag_name) = (id.clone(), name.clone());
+                        st.pending_drag = None;
+                        if let Ok(path) = materialize_named_file(&st.app.directory, &drag_id, &drag_name) {
+                            let _ = start_file_drag_out(hwnd, &path);
+                        }
+                        return 0;
+                    }
+                }
                 st.vm.hover = Some((lx, ly));
                 unsafe { InvalidateRect(hwnd, std::ptr::null(), 0) };
                 return 0;
             }
+            WM_LBUTTONDOWN => {
+                let lx = ((lparam & 0xFFFF) as i16 as f32) / st.dpi;
+                let ly = (((lparam >> 16) & 0xFFFF) as i16 as f32) / st.dpi;
+                st.pending_drag = None;
+                if let Some(hit) = st
+                    .hits
+                    .iter()
+                    .rev()
+                    .find(|h| lx >= h.x && lx <= h.x + h.w && ly >= h.y && ly <= h.y + h.h)
+                {
+                    if let AppAction::OpenFile(ref id, ref name) = hit.action {
+                        st.pending_drag = Some((id.clone(), name.clone(), lx, ly));
+                    }
+                }
+                return 0;
+            }
             WM_LBUTTONUP => {
+                st.pending_drag = None;
                 let lx = ((lparam & 0xFFFF) as i16 as f32) / st.dpi;
                 let ly = (((lparam >> 16) & 0xFFFF) as i16 as f32) / st.dpi;
                 if let Some(hit) = st.hits.iter().rev().find(|h| lx >= h.x && lx <= h.x + h.w && ly >= h.y && ly <= h.y + h.h).cloned() {

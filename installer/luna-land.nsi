@@ -2,7 +2,7 @@ Unicode true
 !include "MUI2.nsh"
 
 Name "Luna Land"
-OutFile "..\target\release\Luna-Land-0.2.1-x64-Setup.exe"
+OutFile "..\target\release\Luna-Land-0.2.2-x64-Setup.exe"
 InstallDir "$LOCALAPPDATA\Programs\Luna Land"
 RequestExecutionLevel user
 SetCompressor /SOLID lzma
@@ -51,7 +51,7 @@ Section "Install"
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "LunaLand" '"$INSTDIR\Luna Land.exe" --background'
 
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\LunaLand" "DisplayName" "Luna Land"
-  WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\LunaLand" "DisplayVersion" "0.2.1"
+  WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\LunaLand" "DisplayVersion" "0.2.2"
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\LunaLand" "Publisher" "Lunare"
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\LunaLand" "DisplayIcon" "$INSTDIR\luna-land.ico"
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\LunaLand" "UninstallString" '"$INSTDIR\Uninstall.exe"'

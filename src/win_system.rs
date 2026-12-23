@@ -674,6 +674,83 @@ mod imp {
         }
     }
 
+    #[windows::core::implement(windows::Win32::System::Ole::IDropSource)]
+    struct FileDropSource;
+
+    impl windows::Win32::System::Ole::IDropSource_Impl for FileDropSource_Impl {
+        fn QueryContinueDrag(
+            &self,
+            fescapepressed: windows::Win32::Foundation::BOOL,
+            grfkeystate: windows::Win32::System::SystemServices::MODIFIERKEYS_FLAGS,
+        ) -> windows::core::HRESULT {
+            if fescapepressed.as_bool() {
+                return windows::Win32::Foundation::DRAGDROP_S_CANCEL;
+            }
+            if (grfkeystate.0 & windows::Win32::System::SystemServices::MK_LBUTTON.0) == 0 {
+                return windows::Win32::Foundation::DRAGDROP_S_DROP;
+            }
+            windows::Win32::Foundation::S_OK
+        }
+
+        fn GiveFeedback(
+            &self,
+            _dweffect: windows::Win32::System::Ole::DROPEFFECT,
+        ) -> windows::core::HRESULT {
+            windows::Win32::Foundation::DRAGDROP_S_USEDEFAULTCURSORS
+        }
+    }
+
+    pub fn start_file_drag_out(hwnd: HWND, path: &std::path::Path) -> bool {
+        use windows::Win32::Foundation::{
+            DRAGDROP_S_CANCEL, DRAGDROP_S_DROP, HWND as WinHwnd,
+        };
+        use windows::Win32::System::Com::IDataObject;
+        use windows::Win32::System::Ole::{
+            DROPEFFECT, DROPEFFECT_COPY, DROPEFFECT_LINK, DoDragDrop, IDropSource, OleInitialize,
+        };
+        use windows::Win32::UI::Shell::{ILFree, IShellFolder, SHBindToParent, SHParseDisplayName};
+        use windows::core::{PCWSTR, Result as WinResult};
+
+        let abs = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        let s = abs.to_string_lossy();
+        let clean = s.strip_prefix(r"\\?\").unwrap_or(&s);
+        let wpath = wide(clean);
+
+        unsafe {
+            let _ = OleInitialize(None);
+            let mut pidl = std::ptr::null_mut();
+            if SHParseDisplayName(PCWSTR(wpath.as_ptr()), None, &mut pidl, 0, None).is_err()
+                || pidl.is_null()
+            {
+                return false;
+            }
+            let mut child_pidl = std::ptr::null_mut();
+            let folder: WinResult<IShellFolder> = SHBindToParent(pidl, Some(&mut child_pidl));
+            let ok = if let (Ok(folder), false) = (folder, child_pidl.is_null()) {
+                let child_arr = [child_pidl as *const _];
+                let data_obj: WinResult<IDataObject> =
+                    folder.GetUIObjectOf(WinHwnd(hwnd), &child_arr, None);
+                if let Ok(data_obj) = data_obj {
+                    let source: IDropSource = FileDropSource.into();
+                    let mut effect = DROPEFFECT(0);
+                    let hr = DoDragDrop(
+                        &data_obj,
+                        &source,
+                        DROPEFFECT_COPY | DROPEFFECT_LINK,
+                        &mut effect,
+                    );
+                    hr == DRAGDROP_S_DROP || hr == DRAGDROP_S_CANCEL
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+            ILFree(Some(pidl));
+            ok
+        }
+    }
+
     pub fn capture_fullscreen_png() -> Result<(PathBuf, bool), String> {
         unsafe {
             let w = GetSystemMetrics(SM_CXSCREEN);
@@ -1152,8 +1229,8 @@ pub use imp::{
     is_top_edge_covered, local_time, lock_workstation, memory_metrics, pick_open_files,
     pick_save_file, ping_host, rasterize_system_glyph, request_public_firewall_allow,
     restart_system, sample_system_stats, send_snip_hotkey, send_vk, set_autostart_enabled,
-    shell_open, shutdown_system, sleep_system, suppress_legacy_osd_window, suppress_osd_hwnd,
-    trim_working_set, wide,
+    shell_open, shutdown_system, sleep_system, start_file_drag_out, suppress_legacy_osd_window,
+    suppress_osd_hwnd, trim_working_set, wide,
 };
 
 #[cfg(not(windows))]
@@ -1172,6 +1249,10 @@ pub fn shell_open(_target: &str) -> bool {
 }
 #[cfg(not(windows))]
 pub fn clipboard_set_files(_paths: &[std::path::PathBuf]) -> bool {
+    false
+}
+#[cfg(not(windows))]
+pub fn start_file_drag_out(_hwnd: *mut std::ffi::c_void, _path: &std::path::Path) -> bool {
     false
 }
 #[cfg(not(windows))]

@@ -36,7 +36,7 @@ Most Dynamic Island apps on Windows wrap Electron, WebView2, or WPF and sit arou
 
 | Implementation | Idle Private RAM | Idle Working Set | Installer Size | Processes |
 | --- | ---: | ---: | ---: | ---: |
-| Luna Land v0.2.1 (Rust + Win32) | < 5.0 MB | ~1.1 MB | ~1.28 MB | 1 |
+| Luna Land v0.2.2 (Rust + Win32) | < 5.0 MB | ~1.1 MB | ~1.30 MB | 1 |
 | Typical WPF or WinUI 3 islands | 45 to 110 MB | 60 to 140 MB | 15 to 80 MB | 1 to 2 |
 | Typical Electron or WebView2 islands | 150 to 320 MB | 180 to 350 MB | 80 to 160 MB | 4 to 7 |
 

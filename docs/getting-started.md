@@ -18,7 +18,7 @@ The script fetches the latest release directly from `fibzzyy/luna-land` on GitHu
 
 Download the latest Windows x64 installer from [https://lunare.web.id/luna-land](https://lunare.web.id/luna-land). You can also download the portable single executable from [GitHub Releases](https://github.com/fibzzyy/luna-land/releases) if you prefer not to run an installer.
 
-1. Run `Luna-Land-0.2.1-x64-Setup.exe`.
+1. Run `Luna-Land-0.2.2-x64-Setup.exe`.
 2. If Windows SmartScreen appears because the binary is unsigned, click **More info** and choose **Run anyway**.
 3. Finish the setup wizard. Luna Land installs to `%LOCALAPPDATA%\Programs\Luna Land` without requiring administrator rights and enables background startup with Windows by default (you can turn this off anytime inside Settings).
 

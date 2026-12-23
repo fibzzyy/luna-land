@@ -399,8 +399,8 @@ impl IslandViewModel {
             Tab::Focus => (408.0, 198.0, 42.0),
             Tab::Capture => (442.0, 198.0, 42.0),
             Tab::Controls => (476.0, 248.0, 38.0),
-            Tab::Transfer => (476.0, 240.0, 38.0),
-            Tab::Settings => (448.0, 372.0, 38.0),
+            Tab::Transfer => (498.0, 266.0, 36.0),
+            Tab::Settings => (532.0, 458.0, 36.0),
         }
     }
 
@@ -625,8 +625,8 @@ pub const LYRIC_PILL_H: f32 = 36.0;
 pub const ACTIVE_H: f32 = 36.0;
 pub const TOAST_W: f32 = 388.0;
 pub const TOAST_H: f32 = 80.0;
-pub const EXPANDED_W: f32 = 476.0;
-pub const EXPANDED_H: f32 = 372.0;
+pub const EXPANDED_W: f32 = 532.0;
+pub const EXPANDED_H: f32 = 458.0;
 pub const SHADOW_PAD_X: f32 = 28.0;
 pub const SHADOW_PAD_BOTTOM: f32 = 34.0;
 pub const FIXED_CANVAS_W: f32 = EXPANDED_W + SHADOW_PAD_X * 2.0 + 40.0;
@@ -2574,9 +2574,9 @@ impl IslandRenderer {
             }
             let by = y + h - 30.0;
             let hint = if en {
-                "Click to open / copy"
+                "Drag out or click to open"
             } else {
-                "Klik buka / salin"
+                "Seret keluar atau klik buka"
             };
             self.draw_text_tracked(pm, s, hint, rx + 2.0, by + 14.0, rw - 178.0, 10.2, FontWeight::Regular, 0.0, C_MUTED, Align::Left);
             self.draw_pill_btn(
@@ -3374,16 +3374,18 @@ impl IslandRenderer {
         hits: &mut Vec<HitTarget>,
     ) {
         let en = vm.config.is_en();
-        let mut ry = y + 2.0;
+        let mut ry = y + 4.0;
+        let lbl_sz = 13.8;
+        let sw_x = x + w - 44.0;
 
-        let r1_cy = ry + 15.0;
+        let r1_cy = ry + 19.0;
         self.draw_text_tracked(
             pm, s,
             if en { "Island Style" } else { "Bentuk Island" },
-            x + 2.0, r1_cy, 220.0, 12.5, FontWeight::Medium, -0.01, C_WHITE, Align::Left,
+            x + 4.0, r1_cy, 240.0, lbl_sz, FontWeight::Medium, -0.01, C_WHITE, Align::Left,
         );
         self.draw_segmented(
-            pm, s, x + w - 154.0, ry + 2.0, 154.0, 26.0,
+            pm, s, x + w - 172.0, ry + 4.0, 172.0, 30.0,
             &[
                 ("Pill", if vm.config.notch_mode { Some(Action::ToggleShape) } else { None }),
                 ("Notch", if !vm.config.notch_mode { Some(Action::ToggleShape) } else { None }),
@@ -3391,17 +3393,17 @@ impl IslandRenderer {
             if vm.config.notch_mode { 1 } else { 0 },
             hits,
         );
-        ry += 34.0;
-        self.fill_rect(pm, s, x + 2.0, ry - 1.0, w - 4.0, 1.0, C_HAIRLINE);
+        ry += 42.0;
+        self.fill_rect(pm, s, x + 4.0, ry - 1.0, w - 8.0, 1.0, C_HAIRLINE);
 
-        let r2_cy = ry + 15.0;
+        let r2_cy = ry + 19.0;
         self.draw_text_tracked(
             pm, s,
             if en { "Language" } else { "Bahasa" },
-            x + 2.0, r2_cy, 220.0, 12.5, FontWeight::Medium, -0.01, C_WHITE, Align::Left,
+            x + 4.0, r2_cy, 240.0, lbl_sz, FontWeight::Medium, -0.01, C_WHITE, Align::Left,
         );
         self.draw_segmented(
-            pm, s, x + w - 112.0, ry + 2.0, 112.0, 26.0,
+            pm, s, x + w - 126.0, ry + 4.0, 126.0, 30.0,
             &[
                 ("ID", if en { Some(Action::ToggleLanguage) } else { None }),
                 ("EN", if !en { Some(Action::ToggleLanguage) } else { None }),
@@ -3409,113 +3411,113 @@ impl IslandRenderer {
             if en { 1 } else { 0 },
             hits,
         );
-        ry += 34.0;
-        self.fill_rect(pm, s, x + 2.0, ry - 1.0, w - 4.0, 1.0, C_HAIRLINE);
+        ry += 42.0;
+        self.fill_rect(pm, s, x + 4.0, ry - 1.0, w - 8.0, 1.0, C_HAIRLINE);
 
-        let r3_cy = ry + 15.0;
+        let r3_cy = ry + 19.0;
         self.draw_text_tracked(
             pm, s,
             if en { "Auto-Lyrics" } else { "Lirik Otomatis" },
-            x + 2.0, r3_cy, 150.0, 12.5, FontWeight::Medium, -0.01, C_WHITE, Align::Left,
+            x + 4.0, r3_cy, 170.0, lbl_sz, FontWeight::Medium, -0.01, C_WHITE, Align::Left,
         );
-        let lyr_lbl_w = self.measure_text_w(if en { "Auto-Lyrics" } else { "Lirik Otomatis" }, 12.5 * s, FontWeight::Medium, -0.01) / s;
+        let lyr_lbl_w = self.measure_text_w(if en { "Auto-Lyrics" } else { "Lirik Otomatis" }, lbl_sz * s, FontWeight::Medium, -0.01) / s;
         self.draw_text_tracked(
             pm, s,
             "LRCLIB",
-            x + 10.0 + lyr_lbl_w, r3_cy, 80.0, 11.0, FontWeight::Regular, 0.0, C_MUTED, Align::Left,
+            x + 12.0 + lyr_lbl_w, r3_cy, 80.0, 11.8, FontWeight::Regular, 0.0, C_MUTED, Align::Left,
         );
-        self.draw_apple_switch(pm, s, x + w - 38.0, r3_cy - 10.0, vm.config.auto_lyrics, Action::ToggleAutoLyrics, hits);
-        ry += 30.0;
-        self.fill_rect(pm, s, x + 2.0, ry - 1.0, w - 4.0, 1.0, C_HAIRLINE);
+        self.draw_apple_switch_lg(pm, s, sw_x, r3_cy - 12.0, vm.config.auto_lyrics, Action::ToggleAutoLyrics, hits);
+        ry += 38.0;
+        self.fill_rect(pm, s, x + 4.0, ry - 1.0, w - 8.0, 1.0, C_HAIRLINE);
 
-        let r_sa_cy = ry + 15.0;
+        let r_sa_cy = ry + 19.0;
         self.draw_text_tracked(
             pm, s,
             if en { "Compact on Maximized" } else { "Mengecil saat Maximized" },
-            x + 2.0, r_sa_cy, 260.0, 12.5, FontWeight::Medium, -0.01, C_WHITE, Align::Left,
+            x + 4.0, r_sa_cy, 330.0, lbl_sz, FontWeight::Medium, -0.01, C_WHITE, Align::Left,
         );
-        self.draw_apple_switch(pm, s, x + w - 38.0, r_sa_cy - 10.0, vm.config.auto_peek, Action::ToggleAutoPeek, hits);
-        ry += 30.0;
-        self.fill_rect(pm, s, x + 2.0, ry - 1.0, w - 4.0, 1.0, C_HAIRLINE);
+        self.draw_apple_switch_lg(pm, s, sw_x, r_sa_cy - 12.0, vm.config.auto_peek, Action::ToggleAutoPeek, hits);
+        ry += 38.0;
+        self.fill_rect(pm, s, x + 4.0, ry - 1.0, w - 8.0, 1.0, C_HAIRLINE);
 
-        let r4_cy = ry + 15.0;
+        let r4_cy = ry + 19.0;
         self.draw_text_tracked(
             pm, s,
             if en { "Hide in Fullscreen" } else { "Sembunyi saat Fullscreen" },
-            x + 2.0, r4_cy, 260.0, 12.5, FontWeight::Medium, -0.01, C_WHITE, Align::Left,
+            x + 4.0, r4_cy, 330.0, lbl_sz, FontWeight::Medium, -0.01, C_WHITE, Align::Left,
         );
-        self.draw_apple_switch(pm, s, x + w - 38.0, r4_cy - 10.0, vm.config.fullscreen_auto_hide, Action::ToggleFullscreenHide, hits);
-        ry += 30.0;
-        self.fill_rect(pm, s, x + 2.0, ry - 1.0, w - 4.0, 1.0, C_HAIRLINE);
+        self.draw_apple_switch_lg(pm, s, sw_x, r4_cy - 12.0, vm.config.fullscreen_auto_hide, Action::ToggleFullscreenHide, hits);
+        ry += 38.0;
+        self.fill_rect(pm, s, x + 4.0, ry - 1.0, w - 8.0, 1.0, C_HAIRLINE);
 
-        let r5_cy = ry + 15.0;
+        let r5_cy = ry + 19.0;
         self.draw_text_tracked(
             pm, s,
             if en { "Notifications" } else { "Notifikasi" },
-            x + 2.0, r5_cy, 260.0, 12.5, FontWeight::Medium, -0.01, C_WHITE, Align::Left,
+            x + 4.0, r5_cy, 330.0, lbl_sz, FontWeight::Medium, -0.01, C_WHITE, Align::Left,
         );
-        self.draw_apple_switch(pm, s, x + w - 38.0, r5_cy - 10.0, !vm.config.silent, Action::ToggleSilent, hits);
-        ry += 29.0;
-        self.fill_rect(pm, s, x + 2.0, ry - 1.0, w - 4.0, 1.0, C_HAIRLINE);
+        self.draw_apple_switch_lg(pm, s, sw_x, r5_cy - 12.0, !vm.config.silent, Action::ToggleSilent, hits);
+        ry += 38.0;
+        self.fill_rect(pm, s, x + 4.0, ry - 1.0, w - 8.0, 1.0, C_HAIRLINE);
 
-        let r6_as_cy = ry + 15.0;
+        let r6_as_cy = ry + 19.0;
         self.draw_text_tracked(
             pm, s,
             if en { "Start with Windows" } else { "Nyala saat Windows Hidup" },
-            x + 2.0, r6_as_cy, 260.0, 12.5, FontWeight::Medium, -0.01, C_WHITE, Align::Left,
+            x + 4.0, r6_as_cy, 330.0, lbl_sz, FontWeight::Medium, -0.01, C_WHITE, Align::Left,
         );
-        self.draw_apple_switch(pm, s, x + w - 38.0, r6_as_cy - 10.0, vm.config.auto_start, Action::ToggleAutoStart, hits);
-        ry += 30.0;
-        self.fill_rect(pm, s, x + 2.0, ry - 1.0, w - 4.0, 1.0, C_HAIRLINE);
+        self.draw_apple_switch_lg(pm, s, sw_x, r6_as_cy - 12.0, vm.config.auto_start, Action::ToggleAutoStart, hits);
+        ry += 38.0;
+        self.fill_rect(pm, s, x + 4.0, ry - 1.0, w - 8.0, 1.0, C_HAIRLINE);
 
-        let r7_hud_cy = ry + 15.0;
+        let r7_hud_cy = ry + 19.0;
         self.draw_text_tracked(
             pm, s,
             if en { "Island HUD (Vol · Charge · Bright)" } else { "HUD Island (Suara · Cas · Layar)" },
-            x + 2.0, r7_hud_cy, 280.0, 12.5, FontWeight::Medium, -0.01, C_WHITE, Align::Left,
+            x + 4.0, r7_hud_cy, 350.0, lbl_sz, FontWeight::Medium, -0.01, C_WHITE, Align::Left,
         );
-        self.draw_apple_switch(pm, s, x + w - 38.0, r7_hud_cy - 10.0, vm.config.hud_osd, Action::ToggleHudOsd, hits);
-        ry += 30.0;
-        self.fill_rect(pm, s, x + 2.0, ry - 1.0, w - 4.0, 1.0, C_HAIRLINE);
+        self.draw_apple_switch_lg(pm, s, sw_x, r7_hud_cy - 12.0, vm.config.hud_osd, Action::ToggleHudOsd, hits);
+        ry += 38.0;
+        self.fill_rect(pm, s, x + 4.0, ry - 1.0, w - 8.0, 1.0, C_HAIRLINE);
 
-        let r6_cy = ry + 18.0;
+        let r6_cy = ry + 22.0;
         match &vm.update_status {
             UpdateStatus::Idle => {
                 let txt = format!("Luna Land v{APP_VERSION} · {}", if en { "GitHub Releases" } else { "Rilis GitHub" });
-                self.draw_text_tracked(pm, s, &txt, x + 2.0, r6_cy, w - 120.0, 12.2, FontWeight::Medium, -0.01, C_SECONDARY, Align::Left);
-                self.draw_pill_btn(pm, s, vm, x + w - 106.0, ry + 5.0, 106.0, 26.0, if en { "Check Update" } else { "Cek Update" }, false, false, Action::CheckUpdate, hits);
+                self.draw_text_tracked(pm, s, &txt, x + 4.0, r6_cy, w - 140.0, 13.2, FontWeight::Medium, -0.01, C_SECONDARY, Align::Left);
+                self.draw_pill_btn(pm, s, vm, x + w - 124.0, ry + 7.0, 124.0, 30.0, if en { "Check Update" } else { "Cek Update" }, false, false, Action::CheckUpdate, hits);
             }
             UpdateStatus::Checking => {
                 let txt = if en { "Checking for updates…" } else { "Memeriksa pembaruan…" };
-                self.draw_text_tracked(pm, s, txt, x + 2.0, r6_cy, w - 16.0, 12.2, FontWeight::Medium, 0.0, C_WHITE, Align::Left);
+                self.draw_text_tracked(pm, s, txt, x + 4.0, r6_cy, w - 16.0, 13.2, FontWeight::Medium, 0.0, C_WHITE, Align::Left);
             }
             UpdateStatus::UpToDate => {
                 let txt = format!("v{APP_VERSION} · {}", if en { "Up to date" } else { "Versi terbaru" });
-                self.draw_text_tracked(pm, s, &txt, x + 2.0, r6_cy, w - 102.0, 12.2, FontWeight::Medium, -0.01, C_WHITE, Align::Left);
-                self.draw_pill_btn(pm, s, vm, x + w - 88.0, ry + 5.0, 88.0, 26.0, if en { "Recheck" } else { "Cek Lagi" }, false, false, Action::CheckUpdate, hits);
+                self.draw_text_tracked(pm, s, &txt, x + 4.0, r6_cy, w - 120.0, 13.2, FontWeight::Medium, -0.01, C_WHITE, Align::Left);
+                self.draw_pill_btn(pm, s, vm, x + w - 102.0, ry + 7.0, 102.0, 30.0, if en { "Recheck" } else { "Cek Lagi" }, false, false, Action::CheckUpdate, hits);
             }
             UpdateStatus::Available(info) => {
                 let txt = format!("v{} {}", info.latest_version, if en { "available" } else { "tersedia" });
-                self.draw_text_tracked(pm, s, &txt, x + 2.0, r6_cy, w - 136.0, 12.4, FontWeight::Bold, -0.01, C_PURE_WHITE, Align::Left);
+                self.draw_text_tracked(pm, s, &txt, x + 4.0, r6_cy, w - 156.0, 13.5, FontWeight::Bold, -0.01, C_PURE_WHITE, Align::Left);
                 if info.asset_url.is_some() {
-                    self.draw_pill_btn(pm, s, vm, x + w - 122.0, ry + 5.0, 122.0, 26.0, if en { "Update Now" } else { "Update Sekarang" }, true, false, Action::InstallUpdate, hits);
+                    self.draw_pill_btn(pm, s, vm, x + w - 140.0, ry + 7.0, 140.0, 30.0, if en { "Update Now" } else { "Update Sekarang" }, true, false, Action::InstallUpdate, hits);
                 } else {
-                    self.draw_pill_btn(pm, s, vm, x + w - 112.0, ry + 5.0, 112.0, 26.0, if en { "Open Release" } else { "Buka Rilis" }, true, false, Action::OpenReleasePage, hits);
+                    self.draw_pill_btn(pm, s, vm, x + w - 126.0, ry + 7.0, 126.0, 30.0, if en { "Open Release" } else { "Buka Rilis" }, true, false, Action::OpenReleasePage, hits);
                 }
             }
             UpdateStatus::Downloading(pct) => {
                 let txt = if en { format!("Downloading update… {pct}%") } else { format!("Mengunduh update… {pct}%") };
-                self.draw_text_tracked(pm, s, &txt, x + 2.0, r6_cy, w - 16.0, 12.2, FontWeight::Medium, 0.0, C_PURE_WHITE, Align::Left);
+                self.draw_text_tracked(pm, s, &txt, x + 4.0, r6_cy, w - 16.0, 13.2, FontWeight::Medium, 0.0, C_PURE_WHITE, Align::Left);
             }
             UpdateStatus::Error(err) => {
-                self.draw_text_tracked(pm, s, err, x + 2.0, r6_cy, w - 98.0, 11.4, FontWeight::Regular, 0.0, C_ORANGE, Align::Left);
-                self.draw_pill_btn(pm, s, vm, x + w - 86.0, ry + 5.0, 86.0, 26.0, if en { "Retry" } else { "Coba Lagi" }, false, false, Action::CheckUpdate, hits);
+                self.draw_text_tracked(pm, s, err, x + 4.0, r6_cy, w - 110.0, 12.2, FontWeight::Regular, 0.0, C_ORANGE, Align::Left);
+                self.draw_pill_btn(pm, s, vm, x + w - 98.0, ry + 7.0, 98.0, 30.0, if en { "Retry" } else { "Coba Lagi" }, false, false, Action::CheckUpdate, hits);
             }
         }
 
-        let fy = y + h - 22.0;
-        let f_cy = fy + 10.0;
-        let mut lx = x + 2.0;
+        let fy = y + h - 26.0;
+        let f_cy = fy + 12.0;
+        let mut lx = x + 4.0;
         let links: [(&str, Action); 5] = [
             (if en { "Open App" } else { "Buka App" }, Action::OpenWebApp),
             (if en { "Tour" } else { "Panduan" }, Action::StartTour),
@@ -3525,25 +3527,25 @@ impl IslandRenderer {
         ];
         for (idx, (lbl, act)) in links.into_iter().enumerate() {
             if idx > 0 {
-                self.draw_text_tracked(pm, s, "·", lx + 2.0, f_cy, 12.0, 11.5, FontWeight::Regular, 0.0, (255, 255, 255, 56), Align::Center);
-                lx += 16.0;
+                self.draw_text_tracked(pm, s, "·", lx + 3.0, f_cy, 12.0, 12.4, FontWeight::Regular, 0.0, (255, 255, 255, 56), Align::Center);
+                lx += 18.0;
             }
-            let tw = (self.measure_text_w(lbl, 11.5 * s, FontWeight::Medium, 0.0) / s).ceil() + 4.0;
-            let hov = hit_check(self.local_hover, lx - 2.0, fy - 2.0, tw + 4.0, 22.0);
-            self.draw_text_tracked(pm, s, lbl, lx, f_cy, tw, 11.5, FontWeight::Medium, 0.0, if hov { C_PURE_WHITE } else { C_SECONDARY }, Align::Left);
-            hits.push(HitTarget { x: lx - 2.0, y: fy - 2.0, w: tw + 4.0, h: 22.0, action: act });
+            let tw = (self.measure_text_w(lbl, 12.6 * s, FontWeight::Medium, 0.0) / s).ceil() + 6.0;
+            let hov = hit_check(self.local_hover, lx - 2.0, fy - 2.0, tw + 4.0, 26.0);
+            self.draw_text_tracked(pm, s, lbl, lx, f_cy, tw, 12.6, FontWeight::Medium, 0.0, if hov { C_PURE_WHITE } else { C_SECONDARY }, Align::Left);
+            hits.push(HitTarget { x: lx - 2.0, y: fy - 2.0, w: tw + 4.0, h: 26.0, action: act });
             lx += tw - 4.0;
         }
 
         let quit_lbl = if en { "Quit" } else { "Keluar" };
-        let qw = (self.measure_text_w(quit_lbl, 11.5 * s, FontWeight::Medium, 0.0) / s).ceil() + 10.0;
+        let qw = (self.measure_text_w(quit_lbl, 12.6 * s, FontWeight::Medium, 0.0) / s).ceil() + 14.0;
         let qx = x + w - qw;
-        let q_hov = hit_check(self.local_hover, qx, fy - 2.0, qw, 22.0);
+        let q_hov = hit_check(self.local_hover, qx, fy - 2.0, qw, 26.0);
         if q_hov {
-            self.fill_rounded(pm, s, qx, fy - 1.0, qw, 21.0, 10.5, (255, 69, 58, 36));
+            self.fill_rounded(pm, s, qx, fy - 1.0, qw, 25.0, 12.5, (255, 69, 58, 36));
         }
-        self.draw_text_tracked(pm, s, quit_lbl, qx, f_cy, qw, 11.5, FontWeight::Medium, 0.0, if q_hov { (255, 115, 108, 255) } else { (255, 95, 88, 215) }, Align::Center);
-        hits.push(HitTarget { x: qx, y: fy - 2.0, w: qw, h: 22.0, action: Action::Quit });
+        self.draw_text_tracked(pm, s, quit_lbl, qx, f_cy, qw, 12.6, FontWeight::Medium, 0.0, if q_hov { (255, 115, 108, 255) } else { (255, 95, 88, 215) }, Align::Center);
+        hits.push(HitTarget { x: qx, y: fy - 2.0, w: qw, h: 26.0, action: Action::Quit });
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3677,6 +3679,35 @@ impl IslandRenderer {
                 hits.push(HitTarget { x: sx, y: sy, w: seg_w, h: seg_h, action: a.clone() });
             }
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_apple_switch_lg(
+        &mut self,
+        pm: &mut Pixmap,
+        s: f32,
+        x: f32,
+        y: f32,
+        on: bool,
+        action: Action,
+        hits: &mut Vec<HitTarget>,
+    ) {
+        let w = 42.0;
+        let h = 24.0;
+        let hov = hit_check(self.local_hover, x - 3.0, y - 3.0, w + 6.0, h + 6.0);
+        let track = if on {
+            if hov { (245, 245, 248, 255) } else { C_PURE_WHITE }
+        } else if hov {
+            (74, 74, 82, 255)
+        } else {
+            (52, 52, 58, 255)
+        };
+        self.fill_rounded(pm, s, x, y, w, h, h * 0.5, track);
+        let knob_cx = if on { x + w - 12.0 } else { x + 12.0 };
+        let knob_cy = y + h * 0.5;
+        let knob_col = if on { (14, 14, 16, 255) } else { (235, 235, 240, 255) };
+        self.fill_circle(pm, s, knob_cx, knob_cy, 9.2, knob_col);
+        hits.push(HitTarget { x: x - 3.0, y: y - 3.0, w: w + 6.0, h: h + 6.0, action });
     }
 
     #[allow(clippy::too_many_arguments)]

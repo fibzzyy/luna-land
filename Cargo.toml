@@ -1,6 +1,6 @@
 [package]
 name = "luna-land"
-version = "0.2.1"
+version = "0.2.2"
 edition = "2024"
 description = "Native Apple-style Dynamic Island for Windows (<5 MB idle RAM) with live lyrics, offline phone transfer, and AI Agent bridge."
 license = "MIT"
@@ -33,10 +33,17 @@ windows = { version = "0.58", features = [
   "Media_Control",
   "Security_Credentials",
   "Storage_Streams",
+  "Win32_Foundation",
   "Win32_Media_Audio",
   "Win32_Media_Audio_Endpoints",
   "Win32_System_Com",
+  "Win32_System_Ole",
+  "Win32_System_SystemServices",
+  "Win32_UI_Shell",
+  "Win32_UI_Shell_Common",
+  "implement",
 ] }
+windows-core = "0.58"
 windows-sys = { version = "=0.61.2", features = [
   "Win32_Foundation",
   "Win32_Graphics_Gdi",
