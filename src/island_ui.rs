@@ -1,5 +1,7 @@
 use std::collections::HashMap;
-use tiny_skia::{FillRule, LineCap, LineJoin, Paint, Path, PathBuilder, Pixmap, Rect, Stroke, Transform};
+use tiny_skia::{
+    FillRule, IntSize, LineCap, LineJoin, Paint, Path, PathBuilder, Pixmap, Rect, Stroke, Transform,
+};
 
 use crate::state::{LyricLine, UiConfig, format_bytes};
 use crate::updater::{APP_VERSION, UpdateCheckResult};
@@ -11,6 +13,13 @@ static INTER_MED: &[u8] = include_bytes!("assets/Inter-Medium.ttf");
 static INTER_SEMI: &[u8] = include_bytes!("assets/Inter-SemiBold.ttf");
 static INTER_BOLD: &[u8] = include_bytes!("assets/Inter-Bold.ttf");
 static LUNARE_MARK_PNG: &[u8] = include_bytes!("assets/lunare-mark-white.png");
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CanvasMode {
+    Compact,
+    LyricsStrip,
+    Full,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Tab {
@@ -704,7 +713,7 @@ impl IslandRenderer {
         (text_w + 84.0).clamp(224.0, LYRIC_PILL_MAX_W)
     }
 
-    pub fn warm_expanded_cache(&mut self, vm: &IslandViewModel, dpi_scale: f32, fixed_canvas: bool) {
+    pub fn warm_expanded_cache(&mut self, vm: &IslandViewModel, dpi_scale: f32, mode: CanvasMode) {
         let s = dpi_scale;
         let (exp_w, exp_h, _) = vm.expanded_size();
         let need_ew = ((exp_w * s).round() as u32).max(16);
@@ -714,39 +723,56 @@ impl IslandRenderer {
                 (c.dpi - s).abs() > 0.01 || c.w != need_ew || c.h != need_eh
             })
         {
-            let (log_w, _) = Self::canvas_size(vm, fixed_canvas);
+            let (log_w, _) = Self::canvas_size(vm, mode);
             let cx = (log_w - exp_w) * 0.5;
             let cy = vm.target_y();
             self.rebuild_expanded_cache(vm, s, cx, cy);
         }
     }
 
-    pub fn compact_buffers(&mut self) {
+    pub fn drop_inactive_caches(&mut self) {
         self.pixmap = None;
         self.expanded_cache = None;
         self.expanded_dirty = true;
         self.toast_cache = None;
         self.toast_dirty = true;
-        self.prev_dirty_px = None;
-        if self.glyphs.len() > 260 {
+        if self.glyphs.len() > 220 {
             self.glyphs.clear();
             self.glyphs.shrink_to_fit();
         }
     }
 
-    pub fn canvas_size(vm: &IslandViewModel, fixed_canvas: bool) -> (f32, f32) {
-        if fixed_canvas {
-            let top_pad = if vm.config.notch_mode { 0.0 } else { 4.0 };
-            (FIXED_CANVAS_W.ceil(), (EXPANDED_H + top_pad + SHADOW_PAD_BOTTOM + 24.0).ceil())
-        } else if vm.is_mini_compact() {
-            ((vm.cur_w + 16.0).ceil(), (vm.cur_y + vm.cur_h + 6.0).ceil())
-        } else {
-            ((vm.cur_w + SHADOW_PAD_X * 2.0).ceil(), (vm.cur_y + vm.cur_h + SHADOW_PAD_BOTTOM).ceil())
+    pub fn compact_buffers(&mut self) {
+        self.drop_inactive_caches();
+        self.prev_dirty_px = None;
+    }
+
+    pub fn canvas_size(vm: &IslandViewModel, mode: CanvasMode) -> (f32, f32) {
+        let top_pad = if vm.config.notch_mode { 0.0 } else { 4.0 };
+        match mode {
+            CanvasMode::Full => (
+                FIXED_CANVAS_W.ceil(),
+                (EXPANDED_H + top_pad + SHADOW_PAD_BOTTOM + 24.0).ceil(),
+            ),
+            CanvasMode::LyricsStrip => (
+                (LYRIC_PILL_MAX_W + SHADOW_PAD_X * 2.0 + 16.0).ceil(),
+                (LYRIC_PILL_H + top_pad + SHADOW_PAD_BOTTOM + 4.0).ceil(),
+            ),
+            CanvasMode::Compact => {
+                if vm.is_mini_compact() {
+                    ((vm.cur_w + 16.0).ceil(), (vm.cur_y + vm.cur_h + 6.0).ceil())
+                } else {
+                    (
+                        (vm.cur_w + SHADOW_PAD_X * 2.0).ceil(),
+                        (vm.cur_y + vm.cur_h + SHADOW_PAD_BOTTOM).ceil(),
+                    )
+                }
+            }
         }
     }
 
-    pub fn capsule_rect(vm: &IslandViewModel, fixed_canvas: bool) -> (f32, f32, f32, f32) {
-        let (log_w, _) = Self::canvas_size(vm, fixed_canvas);
+    pub fn capsule_rect(vm: &IslandViewModel, mode: CanvasMode) -> (f32, f32, f32, f32) {
+        let (log_w, _) = Self::canvas_size(vm, mode);
         let cx = (log_w - vm.cur_w) * 0.5;
         (cx, vm.cur_y, vm.cur_w, vm.cur_h)
     }
@@ -756,15 +782,15 @@ impl IslandRenderer {
         &mut self,
         vm: &IslandViewModel,
         dpi_scale: f32,
-        fixed_canvas: bool,
+        mode: CanvasMode,
         dst_bgra: &mut [u8],
         fb_w: u32,
         fb_h: u32,
         hits: &mut Vec<HitTarget>,
     ) -> (f32, f32) {
         hits.clear();
-        let (log_w, log_h) = Self::canvas_size(vm, fixed_canvas);
-        let (_, cy, cw, ch) = Self::capsule_rect(vm, fixed_canvas);
+        let (log_w, log_h) = Self::canvas_size(vm, mode);
+        let (_, cy, cw, ch) = Self::capsule_rect(vm, mode);
         let radius = vm.cur_r.clamp(4.0, ch * 0.5);
         let s = dpi_scale;
         let cx = (fb_w as f32 / s - cw) * 0.5;
@@ -1027,7 +1053,15 @@ impl IslandRenderer {
     fn rebuild_compact_cache(&mut self, vm: &IslandViewModel, s: f32, lw: f32, lh: f32) {
         let pw = ((lw * s).round() as u32).max(16);
         let ph = ((lh * s).round() as u32).max(8);
-        let mut pm = Pixmap::new(pw, ph).expect("compact pixmap");
+        let mut pm = match self.compact_cache.take() {
+            Some(mut prev) if prev.w == pw && prev.h == ph => {
+                prev.bgra.fill(0);
+                IntSize::from_wh(pw, ph)
+                    .and_then(|sz| Pixmap::from_vec(prev.bgra, sz))
+                    .unwrap_or_else(|| Pixmap::new(pw, ph).expect("compact pixmap"))
+            }
+            _ => Pixmap::new(pw, ph).expect("compact pixmap"),
+        };
         if vm.has_compact_activity() {
             self.draw_active_pill(&mut pm, s, vm, 0.0, 0.0, lw, lh);
         } else {
@@ -1078,11 +1112,11 @@ impl IslandRenderer {
     ) -> (&Pixmap, f32, f32) {
         self.invalidate_all();
         self.reset_dirty_rect();
-        let (log_w, log_h) = Self::canvas_size(vm, false);
+        let (log_w, log_h) = Self::canvas_size(vm, CanvasMode::Compact);
         let px_w = ((log_w * dpi_scale).round() as u32).max(16);
         let px_h = ((log_h * dpi_scale).round() as u32).max(16);
         let mut bgra = vec![0u8; (px_w * px_h * 4) as usize];
-        self.compose_apple_frame_bgra(vm, dpi_scale, false, &mut bgra, px_w, px_h, hits);
+        self.compose_apple_frame_bgra(vm, dpi_scale, CanvasMode::Compact, &mut bgra, px_w, px_h, hits);
         let mut pm = Pixmap::new(px_w, px_h).expect("preview pixmap");
         for (d, s_px) in pm.data_mut().chunks_exact_mut(4).zip(bgra.chunks_exact(4)) {
             d[0] = s_px[2];
@@ -4430,13 +4464,9 @@ fn sd_capsule(
 fn rgba_pixmap_to_bgra(pm: Pixmap, dpi: f32) -> CachedBgraLayer {
     let w = pm.width();
     let h = pm.height();
-    let src = pm.data();
-    let mut bgra = vec![0u8; src.len()];
-    for (d, s) in bgra.chunks_exact_mut(4).zip(src.chunks_exact(4)) {
-        d[0] = s[2];
-        d[1] = s[1];
-        d[2] = s[0];
-        d[3] = s[3];
+    let mut bgra = pm.take();
+    for px in bgra.chunks_exact_mut(4) {
+        px.swap(0, 2);
     }
     CachedBgraLayer { w, h, dpi, bgra }
 }
@@ -4614,12 +4644,12 @@ mod tests {
         let mut renderer = IslandRenderer::new();
         let mut vm = IslandViewModel::new(UiConfig::default());
         vm.expanded = true;
-        let (lw, lh) = IslandRenderer::canvas_size(&vm, true);
+        let (lw, lh) = IslandRenderer::canvas_size(&vm, CanvasMode::Full);
         let fb_w = lw.round() as u32;
         let fb_h = lh.round() as u32;
         let mut buf = vec![0u8; (fb_w * fb_h * 4) as usize];
         let mut hits = Vec::new();
-        renderer.compose_apple_frame_bgra(&vm, 1.0, true, &mut buf, fb_w, fb_h, &mut hits);
+        renderer.compose_apple_frame_bgra(&vm, 1.0, CanvasMode::Full, &mut buf, fb_w, fb_h, &mut hits);
         let t0 = Instant::now();
         let frames = 60;
         for i in 0..frames {
@@ -4627,7 +4657,7 @@ mod tests {
             vm.cur_w = IDLE_W + (EXPANDED_W - IDLE_W) * p;
             vm.cur_h = IDLE_H + (EXPANDED_H - IDLE_H) * p;
             vm.cur_r = 17.0 + (44.0 - 17.0) * p;
-            renderer.compose_apple_frame_bgra(&vm, 1.0, true, &mut buf, fb_w, fb_h, &mut hits);
+            renderer.compose_apple_frame_bgra(&vm, 1.0, CanvasMode::Full, &mut buf, fb_w, fb_h, &mut hits);
         }
         let avg_ms = t0.elapsed().as_secs_f64() * 1000.0 / frames as f64;
         println!("Apple morph avg frame time @1.0x: {avg_ms:.3} ms (144 Hz budget = 6.94 ms)");
@@ -4638,14 +4668,14 @@ mod tests {
         let fb_h2 = (lh * dpi).round() as u32;
         let mut buf2 = vec![0u8; (fb_w2 * fb_h2 * 4) as usize];
         renderer.reset_dirty_rect();
-        renderer.compose_apple_frame_bgra(&vm, dpi, true, &mut buf2, fb_w2, fb_h2, &mut hits);
+        renderer.compose_apple_frame_bgra(&vm, dpi, CanvasMode::Full, &mut buf2, fb_w2, fb_h2, &mut hits);
         let t1 = Instant::now();
         for i in 0..frames {
             let p = (i as f32) / (frames as f32);
             vm.cur_w = IDLE_W + (EXPANDED_W - IDLE_W) * p;
             vm.cur_h = IDLE_H + (EXPANDED_H - IDLE_H) * p;
             vm.cur_r = 17.0 + (44.0 - 17.0) * p;
-            renderer.compose_apple_frame_bgra(&vm, dpi, true, &mut buf2, fb_w2, fb_h2, &mut hits);
+            renderer.compose_apple_frame_bgra(&vm, dpi, CanvasMode::Full, &mut buf2, fb_w2, fb_h2, &mut hits);
         }
         let avg_ms_hidpi = t1.elapsed().as_secs_f64() * 1000.0 / frames as f64;
         println!("Apple morph avg frame time @1.25x: {avg_ms_hidpi:.3} ms (144 Hz budget = 6.94 ms)");
@@ -4676,7 +4706,7 @@ mod tests {
             vm.media.position = 96.0 + (i as f64) * 0.18;
             vm.lyric_scroll = (0.35 - i as f32 * 0.012).max(0.0);
             renderer.invalidate_expanded();
-            renderer.compose_apple_frame_bgra(&vm, dpi, true, &mut buf2, fb_w2, fb_h2, &mut hits);
+            renderer.compose_apple_frame_bgra(&vm, dpi, CanvasMode::Full, &mut buf2, fb_w2, fb_h2, &mut hits);
         }
         let avg_lyric_ms = t2.elapsed().as_secs_f64() * 1000.0 / 30.0;
         println!("Apple Sing Lyrics full redraw @1.25x: {avg_lyric_ms:.3} ms (60 Hz = 16.67 ms, 120 Hz = 8.33 ms)");

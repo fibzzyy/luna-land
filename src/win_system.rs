@@ -102,13 +102,14 @@ mod imp {
         CloseClipboard, EmptyClipboard, GetClipboardData, OpenClipboard, SetClipboardData,
     };
     use windows_sys::Win32::System::Memory::{
-        GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock, SetProcessWorkingSetSizeEx,
+        GMEM_MOVEABLE, GetProcessHeap, GlobalAlloc, GlobalLock, GlobalUnlock, HeapCompact,
+        SetProcessWorkingSetSizeEx,
     };
     use windows_sys::Win32::System::Power::{
         GetSystemPowerStatus, SYSTEM_POWER_STATUS, SetSuspendState,
     };
     use windows_sys::Win32::System::ProcessStatus::{
-        K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS_EX,
+        K32EmptyWorkingSet, K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS_EX,
     };
     use windows_sys::Win32::System::Shutdown::LockWorkStation;
     use windows_sys::Win32::System::SystemInformation::{
@@ -166,7 +167,13 @@ mod imp {
 
     pub fn trim_working_set() {
         unsafe {
-            let _ = SetProcessWorkingSetSizeEx(GetCurrentProcess(), usize::MAX, usize::MAX, 0);
+            let heap = GetProcessHeap();
+            if !heap.is_null() {
+                let _ = HeapCompact(heap, 0);
+            }
+            let proc = GetCurrentProcess();
+            let _ = K32EmptyWorkingSet(proc);
+            let _ = SetProcessWorkingSetSizeEx(proc, usize::MAX, usize::MAX, 0);
         }
     }
 

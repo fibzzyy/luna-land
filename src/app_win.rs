@@ -1771,6 +1771,8 @@ mod host {
         std::thread::spawn(move || {
             run_app_window(app);
             trim_working_set();
+            std::thread::sleep(std::time::Duration::from_millis(350));
+            trim_working_set();
         });
     }
 

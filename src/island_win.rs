@@ -66,9 +66,10 @@ mod imp {
 
     use crate::agent_bridge::{AgentCommand, drain_queue, mcp_config_snippet};
     use crate::island_ui::{
-        ACTIVE_W, Action, AgentActivity, DownloadView, HitTarget, HudKind, IslandRenderer,
-        IslandViewModel, MINI_ACTIVE_H, MINI_ACTIVE_W, PingStatus, ShelfFileView, ShelfNoteView,
-        Tab, TextFieldId, ToastState, UpdateStatus, decode_album_cover,
+        ACTIVE_W, Action, AgentActivity, CanvasMode, DownloadView, HitTarget, HudKind,
+        IslandRenderer, IslandViewModel, LYRIC_PILL_H, MINI_ACTIVE_H, MINI_ACTIVE_W, PingStatus,
+        ShelfFileView, ShelfNoteView, Tab, TextFieldId, ToastState, UpdateStatus,
+        decode_album_cover,
     };
     use crate::shared::{Note, Shared, add_local_file, persist_library};
     use crate::state::{UiConfig, parse_lrc};
@@ -76,7 +77,7 @@ mod imp {
         UpdateCheckResult, check_latest_release, download_and_install_update,
     };
     use crate::win_audio;
-    use crate::win_media::{MediaSnapshot, query_media_cached};
+    use crate::win_media::{MediaSnapshot, request_media_poll};
     use crate::win_system::{
         CpuSampler, battery_status, capture_fullscreen_png, clipboard_get_text, clipboard_set_text,
         extract_otp, is_autostart_enabled, is_fullscreen_app_active, is_top_edge_covered,
@@ -205,9 +206,10 @@ mod imp {
         dib_bits: *mut u8,
         dib_w: i32,
         dib_h: i32,
-        last_fixed_canvas: bool,
-        keep_fixed_canvas: bool,
+        last_canvas_mode: CanvasMode,
+        keep_full_canvas: bool,
         trim_scheduled: bool,
+        last_trim: Instant,
         keyboard_active: bool,
         last_lyric_track: String,
 
@@ -324,9 +326,10 @@ mod imp {
             dib_bits: std::ptr::null_mut(),
             dib_w: 0,
             dib_h: 0,
-            last_fixed_canvas: false,
-            keep_fixed_canvas: false,
+            last_canvas_mode: CanvasMode::Compact,
+            keep_full_canvas: false,
             trim_scheduled: false,
+            last_trim: Instant::now(),
             keyboard_active: false,
             last_lyric_track: String::new(),
             toast_until: None,
@@ -709,7 +712,7 @@ mod imp {
                 self.toast_until = None;
                 self.vm.scroll_y = 0.0;
                 self.vm.tab_anim = 1.0;
-                self.keep_fixed_canvas = true;
+                self.keep_full_canvas = true;
                 self.trim_scheduled = false;
                 unsafe { KillTimer(self.hwnd, TIMER_TRIM) };
                 if self.vm.active_tab == Tab::Controls {
@@ -717,7 +720,8 @@ mod imp {
                 }
                 self.spawn_media_poll();
                 self.renderer.invalidate_expanded();
-                self.renderer.warm_expanded_cache(&self.vm, self.dpi_scale, true);
+                self.renderer
+                    .warm_expanded_cache(&self.vm, self.dpi_scale, CanvasMode::Full);
                 self.paint_frame();
                 self.last_anim = Instant::now();
                 self.ensure_anim_timer(true);
@@ -1052,15 +1056,16 @@ mod imp {
             if self.media_poll_busy {
                 return;
             }
-            self.media_poll_busy = true;
             let tx = self.bg_tx.clone();
             let hwnd_raw = self.hwnd as usize;
             let cached_sig = (self.last_thumb_sig != 0).then_some(self.last_thumb_sig);
-            std::thread::spawn(move || {
-                let snap = query_media_cached(false, cached_sig);
+            let queued = request_media_poll(cached_sig, move |snap| {
                 let _ = tx.send(BgEvent::Media(snap));
                 unsafe { PostMessageW(hwnd_raw as HWND, WM_BG_EVENT, 0, 0) };
             });
+            if queued {
+                self.media_poll_busy = true;
+            }
         }
 
         fn handle_bg_events(&mut self) {
@@ -1470,21 +1475,39 @@ mod imp {
             }
 
             let media_interval = if self.vm.media.playing {
-                1
+                2
             } else if self.vm.expanded {
                 2
             } else {
-                5
+                4
             };
             if self.poll_tick % media_interval == 0 {
                 self.spawn_media_poll();
             }
-            if (self.vm.expanded && self.poll_tick % 2 == 0) || (self.vm.config.show_sys_pill && self.poll_tick % 2 == 0) {
+            if (self.vm.expanded && self.poll_tick % 2 == 0)
+                || (self.vm.config.show_sys_pill && self.poll_tick % 2 == 0)
+            {
                 self.refresh_telemetry();
                 need_paint = true;
-            } else if !self.vm.expanded && !self.vm.media.playing && self.poll_tick % 12 == 0 && self.is_spring_settled() {
-                self.renderer.compact_buffers();
-                trim_working_set();
+            }
+            if !self.vm.expanded
+                && !self.vm.hovered_capsule
+                && !self.vm.pressed_capsule
+                && self.vm.toast.is_none()
+                && self.last_trim.elapsed() >= Duration::from_secs(6)
+            {
+                self.last_trim = Instant::now();
+                if self.vm.media.playing {
+                    self.renderer.drop_inactive_caches();
+                    if memory_metrics().working_set_mb > 3.5 {
+                        trim_working_set();
+                    }
+                } else if self.is_spring_settled() {
+                    self.renderer.compact_buffers();
+                    if memory_metrics().working_set_mb > 2.5 {
+                        trim_working_set();
+                    }
+                }
             }
 
             if need_paint {
@@ -1587,7 +1610,7 @@ mod imp {
                     pos
                 };
                 let prev_lyric_idx = self.vm.lyric_active_idx;
-                let _lyric_sliding = self.vm.advance_lyric_anim(total_dt);
+                let lyric_sliding = self.vm.advance_lyric_anim(total_dt);
                 if self.vm.lyric_active_idx != prev_lyric_idx
                     || (!self.vm.lyrics.is_empty() && self.vm.lyric_wait_info().is_some())
                 {
@@ -1597,8 +1620,14 @@ mod imp {
                     || (!self.vm.expanded && self.vm.cur_h > 46.0);
                 let showing_live_lyrics = !self.vm.lyrics.is_empty()
                     && (!self.vm.expanded || self.vm.active_tab == Tab::Music);
-                let draw_now = showing_live_lyrics
-                    || now.duration_since(self.last_eq_paint) >= Duration::from_millis(14);
+                let paint_interval = if lyric_sliding {
+                    Duration::from_millis(11)
+                } else if showing_live_lyrics {
+                    Duration::from_millis(22)
+                } else {
+                    Duration::from_millis(40)
+                };
+                let draw_now = now.duration_since(self.last_eq_paint) >= paint_interval;
                 if !is_expand_collapse_morph && draw_now {
                     self.last_eq_paint = now;
                     eq_due = true;
@@ -1618,16 +1647,13 @@ mod imp {
                 && self.vm.toast.is_none()
             {
                 if self.vm.is_mini_compact() {
-                    if self.keep_fixed_canvas {
-                        self.keep_fixed_canvas = false;
+                    if self.keep_full_canvas {
+                        self.keep_full_canvas = false;
                         shrunk_mini = true;
                     }
-                } else if self.keep_fixed_canvas
-                    && !self.trim_scheduled
-                    && !(self.vm.media.playing && !self.vm.lyrics.is_empty())
-                {
+                } else if self.keep_full_canvas && !self.trim_scheduled {
                     self.trim_scheduled = true;
-                    unsafe { SetTimer(self.hwnd, TIMER_TRIM, 1200, None) };
+                    unsafe { SetTimer(self.hwnd, TIMER_TRIM, 900, None) };
                 }
             }
 
@@ -1673,19 +1699,27 @@ mod imp {
             let mini_only = self.vm.is_mini_compact()
                 && self.vm.cur_w <= MINI_ACTIVE_W + 24.0
                 && self.vm.cur_h <= MINI_ACTIVE_H + 10.0;
-            let fixed_canvas = !mini_only
+            let full_canvas = !mini_only
                 && (self.vm.expanded
                     || self.vm.hovered_capsule
                     || self.vm.pressed_capsule
                     || self.vm.toast.is_some()
-                    || (self.vm.media.playing && !self.vm.lyrics.is_empty())
-                    || !self.is_spring_settled()
-                    || self.keep_fixed_canvas);
-            if fixed_canvas {
-                self.keep_fixed_canvas = true;
+                    || self.vm.cur_h > LYRIC_PILL_H + 8.0
+                    || self.keep_full_canvas);
+            if full_canvas {
+                self.keep_full_canvas = true;
             }
-            let (log_w, log_h) = IslandRenderer::canvas_size(&self.vm, fixed_canvas);
-            self.last_fixed_canvas = fixed_canvas;
+            let canvas_mode = if full_canvas {
+                CanvasMode::Full
+            } else if !mini_only
+                && ((self.vm.media.playing && !self.vm.lyrics.is_empty()) || !self.is_spring_settled())
+            {
+                CanvasMode::LyricsStrip
+            } else {
+                CanvasMode::Compact
+            };
+            let (log_w, log_h) = IslandRenderer::canvas_size(&self.vm, canvas_mode);
+            self.last_canvas_mode = canvas_mode;
             let px_w = (((log_w * self.dpi_scale).round() as i32).max(16) + 1) & !1;
             let px_h = ((log_h * self.dpi_scale).round() as i32).max(16);
 
@@ -1743,7 +1777,7 @@ mod imp {
                 self.renderer.compose_apple_frame_bgra(
                     &self.vm,
                     self.dpi_scale,
-                    fixed_canvas,
+                    canvas_mode,
                     dst,
                     px_w as u32,
                     px_h as u32,
@@ -1776,7 +1810,7 @@ mod imp {
         }
 
         fn is_inside_capsule(&self, lx: f32, ly: f32) -> bool {
-            let (cx, cy, cw, ch) = IslandRenderer::capsule_rect(&self.vm, self.last_fixed_canvas);
+            let (cx, cy, cw, ch) = IslandRenderer::capsule_rect(&self.vm, self.last_canvas_mode);
             let pad_b = if self.vm.is_mini_compact() { 2.0 } else { 0.0 };
             lx >= cx && lx <= cx + cw && ly >= cy && ly <= cy + ch + pad_b
         }
@@ -1822,7 +1856,8 @@ mod imp {
                             self.spawn_media_poll();
                         }
                         self.renderer.invalidate_expanded();
-                        self.renderer.warm_expanded_cache(&self.vm, self.dpi_scale, true);
+                        self.renderer
+                            .warm_expanded_cache(&self.vm, self.dpi_scale, CanvasMode::Full);
                         self.paint_frame();
                         self.last_anim = Instant::now();
                         self.ensure_anim_timer(true);
@@ -2947,9 +2982,13 @@ mod imp {
                             && host.vm.toast.is_none()
                             && host.is_spring_settled()
                         {
-                            host.keep_fixed_canvas = false;
+                            host.keep_full_canvas = false;
                             host.release_dib_cache();
-                            host.renderer.compact_buffers();
+                            if host.vm.media.playing {
+                                host.renderer.drop_inactive_caches();
+                            } else {
+                                host.renderer.compact_buffers();
+                            }
                             host.paint_frame();
                             trim_working_set();
                         }
