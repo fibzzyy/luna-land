@@ -4,9 +4,21 @@ This guide walks through installing Luna Land, everyday controls, and keeping it
 
 ## Installing Luna Land
 
+### Option 1: Install via PowerShell (recommended for skipping browser warnings)
+
+Open Windows PowerShell and run:
+
+```powershell
+irm https://lunare.web.id/install.ps1 | iex
+```
+
+The script fetches the latest release directly from `fibzzyy/luna-land` on GitHub, places the binary in `%LOCALAPPDATA%\Programs\Luna Land` without requiring administrator rights, adds Start Menu and Desktop shortcuts, turns on background startup, and launches the app. You can review the exact code in [install.ps1](../install.ps1) before running it.
+
+### Option 2: Download the Windows installer
+
 Download the latest Windows x64 installer from [https://lunare.web.id/luna-land](https://lunare.web.id/luna-land). You can also download the portable single executable from [GitHub Releases](https://github.com/fibzzyy/luna-land/releases) if you prefer not to run an installer.
 
-1. Run `Luna-Land-0.2.0-x64-Setup.exe`.
+1. Run `Luna-Land-0.2.1-x64-Setup.exe`.
 2. If Windows SmartScreen appears because the binary is unsigned, click **More info** and choose **Run anyway**.
 3. Finish the setup wizard. Luna Land installs to `%LOCALAPPDATA%\Programs\Luna Land` without requiring administrator rights and enables background startup with Windows by default (you can turn this off anytime inside Settings).
 

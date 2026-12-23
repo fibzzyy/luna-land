@@ -16,7 +16,19 @@ Download the Windows installer on the official website at [lunare.web.id/luna-la
 
 The easiest way to install Luna Land is to grab the Windows x64 installer (around 1.28 MB) from [https://lunare.web.id/luna-land](https://lunare.web.id/luna-land). You can also browse past builds in [GitHub Releases](https://github.com/fibzzyy/luna-land/releases).
 
-Because this is a free open-source build without a paid EV code-signing certificate, Windows SmartScreen may pop up the first time you run the installer. Click More info and then Run anyway, or build the executable yourself from the source code in this repository.
+### Install via PowerShell
+
+If you want to skip browser download warnings, open Windows PowerShell and run:
+
+```powershell
+irm https://lunare.web.id/install.ps1 | iex
+```
+
+You can inspect the full script in [install.ps1](install.ps1). It downloads the latest Windows x64 build straight from GitHub Releases, installs it into `%LOCALAPPDATA%\Programs\Luna Land` without admin rights, creates Start Menu and Desktop shortcuts, and launches Luna Land automatically.
+
+### Windows SmartScreen note
+
+Because this is a free open-source build without a paid EV code-signing certificate, Windows SmartScreen may pop up the first time you run the installer. Click More info and then Run anyway, use the PowerShell command above, or build the executable yourself from the source code in this repository.
 
 ## Why I built this
 
@@ -24,7 +36,7 @@ Most Dynamic Island apps on Windows wrap Electron, WebView2, or WPF and sit arou
 
 | Implementation | Idle Private RAM | Idle Working Set | Installer Size | Processes |
 | --- | ---: | ---: | ---: | ---: |
-| Luna Land v0.2.0 (Rust + Win32) | < 5.0 MB | ~1.1 MB | ~1.28 MB | 1 |
+| Luna Land v0.2.1 (Rust + Win32) | < 5.0 MB | ~1.1 MB | ~1.28 MB | 1 |
 | Typical WPF or WinUI 3 islands | 45 to 110 MB | 60 to 140 MB | 15 to 80 MB | 1 to 2 |
 | Typical Electron or WebView2 islands | 150 to 320 MB | 180 to 350 MB | 80 to 160 MB | 4 to 7 |
 
