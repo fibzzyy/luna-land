@@ -778,7 +778,46 @@ mod imp {
             self.paint();
         }
 
+        fn push_notification(&mut self, badge: &str, sender: &str, body: &str, kind: &str) {
+            let clean_body = body.trim();
+            if clean_body.is_empty() {
+                return;
+            }
+            if self
+                .vm
+                .notifications
+                .first()
+                .is_some_and(|n| n.sender == sender && n.body == clean_body)
+            {
+                return;
+            }
+            let entry = crate::island_ui::NotificationEntry {
+                badge: badge.chars().take(3).collect(),
+                sender: sender.to_string(),
+                body: clean_body.chars().take(240).collect(),
+                time: local_time().hhmm(),
+                kind: kind.to_string(),
+                copy_text: clean_body.to_string(),
+            };
+            self.vm.notifications.insert(0, entry);
+            if self.vm.notifications.len() > 20 {
+                self.vm.notifications.truncate(20);
+            }
+            if !(self.vm.expanded && self.vm.active_tab == Tab::Notifications) {
+                self.vm.unread_notifications = (self.vm.unread_notifications + 1).min(99);
+            }
+            self.renderer.invalidate_expanded();
+        }
+
         fn show_toast(&mut self, badge: &str, sender: &str, body: &str) {
+            let kind = if badge.eq_ignore_ascii_case("AI") {
+                "agent"
+            } else if badge.eq_ignore_ascii_case("HP") || badge.eq_ignore_ascii_case("TR") {
+                "transfer"
+            } else {
+                "system"
+            };
+            self.push_notification(badge, sender, body, kind);
             if self.vm.config.silent {
                 return;
             }
@@ -962,6 +1001,7 @@ mod imp {
         fn sync_library_from_shared(&mut self, notify: bool) {
             let mut cfg_changed = false;
             let mut peek_changed = false;
+            let mut lyrics_toggled_on = false;
             {
                 let shared_cfg = self.app.config.lock().unwrap();
                 if shared_cfg.language != self.vm.config.language
@@ -977,6 +1017,7 @@ mod imp {
                     || shared_cfg.focus_minutes != self.vm.config.focus_minutes
                 {
                     let focus_changed = shared_cfg.focus_minutes != self.vm.config.focus_minutes;
+                    let lyrics_changed = shared_cfg.auto_lyrics != self.vm.config.auto_lyrics;
                     peek_changed = shared_cfg.auto_peek != self.vm.config.auto_peek
                         || shared_cfg.notch_mode != self.vm.config.notch_mode;
                     HOOK_HUD_ENABLED.store(shared_cfg.hud_osd, Ordering::Relaxed);
@@ -984,8 +1025,20 @@ mod imp {
                     if focus_changed && !self.vm.timer_running && !self.vm.timer_is_break {
                         self.vm.timer_seconds = self.vm.config.focus_minutes * 60;
                     }
+                    if lyrics_changed {
+                        if self.vm.config.auto_lyrics {
+                            self.last_lyric_track.clear();
+                            lyrics_toggled_on = true;
+                        } else {
+                            self.vm.lyrics.clear();
+                            self.vm.lyrics_loading = false;
+                        }
+                    }
                     cfg_changed = true;
                 }
+            }
+            if lyrics_toggled_on {
+                self.spawn_media_poll();
             }
             if peek_changed {
                 self.update_peek_state();
@@ -1944,6 +1997,9 @@ mod imp {
                         self.vm.focused_field = None;
                         self.set_keyboard_active(false);
                         self.vm.tab_anim = 0.0;
+                        if tab == Tab::Notifications {
+                            self.vm.unread_notifications = 0;
+                        }
                         let (next_w, next_h, _) = self.vm.expanded_size();
                         if (next_w - prev_w).abs() < 1.0 && (next_h - prev_h).abs() < 1.0 {
                             self.vel_w += 22.0;
@@ -1966,6 +2022,11 @@ mod imp {
                 Action::Collapse => self.set_expanded(false),
                 Action::OpenWebApp => {
                     crate::app_win::open_or_focus(self.app.clone());
+                }
+                Action::ClearNotifications => {
+                    self.vm.notifications.clear();
+                    self.vm.unread_notifications = 0;
+                    self.renderer.invalidate_expanded();
                 }
                 Action::DismissToast => {
                     self.vm.toast = None;
@@ -3673,8 +3734,8 @@ pub fn render_preview_suite(out_dir: &std::path::Path) -> std::io::Result<()> {
 
     vm.tour_step = None;
     vm.update_banner = Some(crate::island_ui::UpdateBannerState {
-        version: "0.2.2".into(),
-        current_version: "0.2.1".into(),
+        version: "0.2.3".into(),
+        current_version: "0.2.2".into(),
         downloading: None,
         can_install: true,
     });
@@ -3685,6 +3746,32 @@ pub fn render_preview_suite(out_dir: &std::path::Path) -> std::io::Result<()> {
     save_shot(&mut renderer, &vm, &mut hits, "06e-update-banner.png")?;
 
     vm.update_banner = None;
+    vm.expanded = true;
+    vm.active_tab = Tab::Notifications;
+    vm.notifications = vec![
+        crate::island_ui::NotificationEntry {
+            badge: "HP".into(),
+            sender: "Transfer HP".into(),
+            body: "Proposal-Final.pdf (1.8 MB) diterima dari iPhone.".into(),
+            time: "16:24".into(),
+            kind: "transfer".into(),
+            copy_text: "Proposal-Final.pdf".into(),
+        },
+        crate::island_ui::NotificationEntry {
+            badge: "AI".into(),
+            sender: "AI Agent".into(),
+            body: "app-release.apk siap dikirim ke HP di Transfer HP.".into(),
+            time: "16:30".into(),
+            kind: "agent".into(),
+            copy_text: "app-release.apk".into(),
+        },
+    ];
+    let (ew, eh, er) = vm.expanded_size();
+    vm.cur_w = ew;
+    vm.cur_h = eh;
+    vm.cur_r = er;
+    save_shot(&mut renderer, &vm, &mut hits, "06g-notifications-tab.png")?;
+
     crate::app_win::render_app_previews(out_dir)?;
 
     Ok(())

@@ -78,6 +78,7 @@ mod imp {
         cached_artist: String,
         cached_thumb_sig: u64,
         cached_duration: f64,
+        last_position: f64,
     }
 
     impl WorkerState {
@@ -94,6 +95,7 @@ mod imp {
                 cached_artist: String::new(),
                 cached_thumb_sig: 0,
                 cached_duration: -1.0,
+                last_position: 0.0,
             }
         }
 
@@ -106,6 +108,7 @@ mod imp {
             self.cached_artist.clear();
             self.cached_thumb_sig = 0;
             self.cached_duration = -1.0;
+            self.last_position = 0.0;
             self.props_dirty.store(true, Ordering::Release);
         }
 
@@ -228,10 +231,13 @@ mod imp {
 
             let duration_changed =
                 self.cached_duration >= 0.0 && (duration - self.cached_duration).abs() > 1.5;
+            let pos_jumped_back = position + 3.0 < self.last_position;
+            self.last_position = position;
             let need_props = include_base64
                 || self.props_dirty.swap(false, Ordering::AcqRel)
                 || self.cached_title.is_empty()
                 || duration_changed
+                || pos_jumped_back
                 || (self.cached_thumb_sig != 0 && caller_thumb_sig != Some(self.cached_thumb_sig));
 
             let mut thumbnail_raw = None;

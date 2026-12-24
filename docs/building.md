@@ -41,4 +41,4 @@ After compiling the release binary and copying it to `target\release\Luna Land.e
 makensis .\installer\luna-land.nsi
 ```
 
-This creates `target\release\Luna-Land-0.2.0-x64-Setup.exe` (around 1.28 MB compressed with solid LZMA).
+This creates `target\release\Luna-Land-0.2.3-x64-Setup.exe` (around 1.30 MB compressed with solid LZMA).

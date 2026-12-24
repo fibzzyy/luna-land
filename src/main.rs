@@ -41,7 +41,7 @@ use tower::ServiceExt;
 use tower_http::services::ServeFile;
 use uuid::Uuid;
 
-use shared::{App, Entry, Library, Note, Shared, persist_library};
+use shared::{App, Entry, Library, Note, Shared, persist_library, persist_notes};
 use state::UiConfig;
 use updater::{APP_VERSION, check_latest_release, cleanup_old_binary, download_and_install_update};
 
@@ -858,6 +858,7 @@ fn note(app: &App, key: Option<&str>, text: String) -> Result<StatusCode, HttpEr
         library.notes.remove(0);
     }
     library.notes.push(Note::new(key.is_some(), text));
+    let _ = persist_notes(&app.directory, &library.notes);
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -885,6 +886,7 @@ fn remove_note(app: &App, key: Option<&str>, id: Uuid) -> Result<StatusCode, Htt
     if library.notes.len() == before {
         return Err(NOT_FOUND);
     }
+    let _ = persist_notes(&app.directory, &library.notes);
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -905,5 +907,6 @@ fn clear_notes_http(app: &App, key: Option<&str>) -> Result<StatusCode, HttpErro
         return Err(NOT_FOUND);
     }
     library.notes.clear();
+    let _ = persist_notes(&app.directory, &library.notes);
     Ok(StatusCode::NO_CONTENT)
 }

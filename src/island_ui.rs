@@ -24,16 +24,18 @@ pub enum CanvasMode {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Tab {
     Music = 0,
-    Transfer = 1,
-    Focus = 2,
-    Capture = 3,
-    Controls = 4,
-    Settings = 5,
+    Notifications = 1,
+    Transfer = 2,
+    Focus = 3,
+    Capture = 4,
+    Controls = 5,
+    Settings = 6,
 }
 
 impl Tab {
-    pub const ALL: [Tab; 6] = [
+    pub const ALL: [Tab; 7] = [
         Tab::Music,
+        Tab::Notifications,
         Tab::Transfer,
         Tab::Focus,
         Tab::Capture,
@@ -59,6 +61,7 @@ pub enum Action {
     TogglePin,
     Collapse,
     OpenWebApp,
+    ClearNotifications,
     DismissToast,
     CopyToast,
     SetFocusPreset(i32),
@@ -207,6 +210,16 @@ pub struct UpdateBannerState {
     pub can_install: bool,
 }
 
+#[derive(Clone, Debug)]
+pub struct NotificationEntry {
+    pub badge: String,
+    pub sender: String,
+    pub body: String,
+    pub time: String,
+    pub kind: String,
+    pub copy_text: String,
+}
+
 #[derive(Clone, Debug, Default)]
 pub enum UpdateStatus {
     #[default]
@@ -239,6 +252,8 @@ pub struct IslandViewModel {
     pub toast: Option<ToastState>,
     pub tour_step: Option<u8>,
     pub update_banner: Option<UpdateBannerState>,
+    pub notifications: Vec<NotificationEntry>,
+    pub unread_notifications: usize,
     pub hud: Option<HudKind>,
     pub agent_activity: Option<AgentActivity>,
     pub notice: Option<String>,
@@ -323,6 +338,8 @@ impl IslandViewModel {
             toast: None,
             tour_step: None,
             update_banner: None,
+            notifications: Vec::new(),
+            unread_notifications: 0,
             hud: None,
             agent_activity: None,
             notice: None,
@@ -396,6 +413,7 @@ impl IslandViewModel {
                     (408.0, 198.0, 42.0)
                 }
             }
+            Tab::Notifications => (492.0, 326.0, 36.0),
             Tab::Focus => (408.0, 198.0, 42.0),
             Tab::Capture => (442.0, 198.0, 42.0),
             Tab::Controls => (476.0, 248.0, 38.0),
@@ -2149,6 +2167,7 @@ impl IslandRenderer {
                 let selected = vm.active_tab == tab;
                 let icon = match tab {
                     Tab::Music => "music",
+                    Tab::Notifications => "bell",
                     Tab::Transfer => "transfer",
                     Tab::Focus => "focus",
                     Tab::Capture => "capture",
@@ -2168,6 +2187,9 @@ impl IslandRenderer {
                     Action::SelectTab(tab),
                     hits,
                 );
+                if tab == Tab::Notifications && vm.unread_notifications > 0 {
+                    self.fill_circle(pm, s, tx + 18.5, iy + 5.5, 2.8, C_BLUE);
+                }
                 tx += 28.0;
             }
 
@@ -2183,6 +2205,7 @@ impl IslandRenderer {
             let stage_h = h - 12.0 - 30.0 - 16.0;
 
             match vm.active_tab {
+                Tab::Notifications => self.draw_notifications_tab(pm, s, vm, stage_x, stage_y, stage_w, stage_h, hits),
                 Tab::Transfer => self.draw_transfer_tab(pm, s, vm, stage_x, stage_y, stage_w, stage_h, hits),
                 Tab::Focus => self.draw_focus_tab(pm, s, vm, stage_x, stage_y, stage_w, stage_h, hits),
                 Tab::Capture => self.draw_capture_tab(pm, s, vm, stage_x, stage_y, stage_w, stage_h, hits),
@@ -2199,6 +2222,183 @@ impl IslandRenderer {
             self.fill_rounded(pm, s, bx, by, bw, 26.0, 13.0, (28, 28, 32, 248));
             self.stroke_rounded(pm, s, bx + 0.5, by + 0.5, bw - 1.0, 25.0, 12.5, (255, 255, 255, 32), 0.9);
             self.draw_text_tracked(pm, s, msg, bx + 10.0, by + 13.0, bw - 20.0, 11.0, FontWeight::Medium, 0.0, C_PURE_WHITE, Align::Center);
+        }
+    }
+
+    fn wrap_lines_island(
+        &mut self,
+        text: &str,
+        max_w: f32,
+        size: f32,
+        weight: FontWeight,
+        s: f32,
+        max_lines: usize,
+    ) -> Vec<String> {
+        let mut lines = Vec::new();
+        let cleaned = text.replace("**", "").replace("__", "").replace('`', "");
+        let max_px = max_w * s;
+        for para in cleaned.lines() {
+            let trimmed = para.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let mut cur = String::new();
+            for word in trimmed.split_whitespace() {
+                let candidate = if cur.is_empty() {
+                    word.to_string()
+                } else {
+                    format!("{cur} {word}")
+                };
+                if self.measure_text_w(&candidate, size * s, weight, 0.0) <= max_px {
+                    cur = candidate;
+                } else {
+                    if !cur.is_empty() {
+                        lines.push(cur);
+                        if lines.len() >= max_lines {
+                            return lines;
+                        }
+                    }
+                    cur = word.to_string();
+                }
+            }
+            if !cur.is_empty() {
+                lines.push(cur);
+                if lines.len() >= max_lines {
+                    return lines;
+                }
+            }
+        }
+        lines
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_notifications_tab(
+        &mut self,
+        pm: &mut Pixmap,
+        s: f32,
+        vm: &IslandViewModel,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        hits: &mut Vec<HitTarget>,
+    ) {
+        let en = vm.config.is_en();
+        let total = vm.notifications.len();
+        let title = if en { "Notifications" } else { "Notifikasi" };
+        self.draw_text_tracked(
+            pm,
+            s,
+            title,
+            x + 2.0,
+            y + 13.0,
+            160.0,
+            14.2,
+            FontWeight::Bold,
+            -0.015,
+            C_PURE_WHITE,
+            Align::Left,
+        );
+        if total > 0 {
+            let tw = self.measure_text_w(title, 14.2 * s, FontWeight::Bold, -0.015) / s;
+            let bx = x + 10.0 + tw;
+            let cnt = total.to_string();
+            let bw = (cnt.len() as f32 * 7.5 + 14.0).max(22.0);
+            self.fill_rounded(pm, s, bx, y + 4.0, bw, 18.0, 9.0, C_SURFACE);
+            self.draw_text_tracked(pm, s, &cnt, bx, y + 13.0, bw, 10.6, FontWeight::Bold, 0.0, C_SECONDARY, Align::Center);
+        }
+
+        if !vm.notifications.is_empty() {
+            let cw = if en { 64.0 } else { 78.0 };
+            self.draw_pill_btn(
+                pm,
+                s,
+                vm,
+                x + w - cw,
+                y + 1.0,
+                cw,
+                24.0,
+                if en { "Clear" } else { "Bersihkan" },
+                false,
+                false,
+                Action::ClearNotifications,
+                hits,
+            );
+        }
+
+        let list_y = y + 34.0;
+        let list_h = h - 34.0;
+
+        if vm.notifications.is_empty() {
+            self.fill_rounded(pm, s, x, list_y + 8.0, w, list_h - 14.0, 18.0, C_SURFACE);
+            let cx = x + w * 0.5;
+            let cy = list_y + list_h * 0.42;
+            self.fill_circle(pm, s, cx, cy, 20.0, (255, 255, 255, 16));
+            self.draw_icon(pm, s, "bell", cx, cy, 16.0, C_SECONDARY);
+            self.draw_text_tracked(
+                pm,
+                s,
+                if en { "All caught up" } else { "Belum ada notifikasi" },
+                x + 20.0,
+                cy + 36.0,
+                w - 40.0,
+                13.2,
+                FontWeight::Bold,
+                -0.01,
+                C_WHITE,
+                Align::Center,
+            );
+            self.draw_text_tracked(
+                pm,
+                s,
+                if en { "Phone files, notes, downloads, and AI Agent alerts appear here." } else { "File dari HP, pesan, unduhan selesai, dan notif AI Agent tampil di sini." },
+                x + 24.0,
+                cy + 56.0,
+                w - 48.0,
+                11.2,
+                FontWeight::Regular,
+                0.0,
+                C_MUTED,
+                Align::Center,
+            );
+            return;
+        }
+
+        let mut cy = list_y - vm.scroll_y;
+        let bottom = list_y + list_h;
+
+        for item in &vm.notifications {
+            let lines = self.wrap_lines_island(&item.body, w - 124.0, 11.4, FontWeight::Regular, s, 2);
+            let ch = if lines.len() >= 2 { 68.0 } else { 54.0 };
+            if cy >= list_y - 2.0 && cy + ch <= bottom + 2.0 {
+                let hov = hit_check(self.local_hover, x, cy, w, ch);
+                self.fill_rounded(pm, s, x, cy, w, ch, 14.0, if hov { C_SURFACE_HOVER } else { C_SURFACE });
+
+                let badge_bg = if item.kind == "agent" { (10, 132, 255, 36) } else { (255, 255, 255, 22) };
+                let badge_fg = if item.kind == "agent" { C_BLUE } else { C_PURE_WHITE };
+                self.fill_circle(pm, s, x + 22.0, cy + ch * 0.5, 13.0, badge_bg);
+                self.draw_text_tracked(pm, s, &item.badge, x + 9.0, cy + ch * 0.5, 26.0, 10.0, FontWeight::Bold, 0.0, badge_fg, Align::Center);
+
+                self.draw_text_tracked(pm, s, &item.sender, x + 44.0, cy + 16.0, w - 168.0, 12.2, FontWeight::Bold, -0.01, C_PURE_WHITE, Align::Left);
+                self.draw_text_tracked(pm, s, &item.time, x + w - 118.0, cy + 16.0, 44.0, 10.4, FontWeight::Regular, 0.0, C_MUTED, Align::Right);
+
+                if let Some(l1) = lines.first() {
+                    self.draw_text_tracked(pm, s, l1, x + 44.0, cy + 34.0, w - 124.0, 11.4, FontWeight::Regular, 0.0, C_SECONDARY, Align::Left);
+                }
+                if let Some(l2) = lines.get(1) {
+                    self.draw_text_tracked(pm, s, l2, x + 44.0, cy + 50.0, w - 124.0, 11.4, FontWeight::Regular, 0.0, C_SECONDARY, Align::Left);
+                }
+
+                let act_w = 58.0;
+                let act_x = x + w - 10.0 - act_w;
+                let act_y = cy + (ch - 24.0) * 0.5;
+                if item.kind == "transfer" {
+                    self.draw_pill_btn(pm, s, vm, act_x, act_y, act_w, 24.0, if en { "Open" } else { "Buka" }, false, false, Action::SelectTab(Tab::Transfer), hits);
+                } else {
+                    self.draw_pill_btn(pm, s, vm, act_x, act_y, act_w, 24.0, if en { "Copy" } else { "Salin" }, false, false, Action::CopyText(item.copy_text.clone()), hits);
+                }
+            }
+            cy += ch + 8.0;
         }
     }
 
@@ -2993,6 +3193,10 @@ impl IslandRenderer {
         );
         self.draw_ghost_icon_btn(pm, s, mid_x + 38.0, ctrl_cy - 19.0, 38.0, "next", 19.0, false, Some((255, 255, 255, 240)), Action::MediaNext, hits);
 
+        self.draw_ghost_icon_btn(pm, s, ix + iw - 82.0, ctrl_cy - 14.0, 26.0, "bell", 12.5, false, Some((255, 255, 255, 84)), Action::SelectTab(Tab::Notifications), hits);
+        if vm.unread_notifications > 0 {
+            self.fill_circle(pm, s, ix + iw - 62.5, ctrl_cy - 8.5, 2.9, C_BLUE);
+        }
         self.draw_ghost_icon_btn(pm, s, ix + iw - 54.0, ctrl_cy - 14.0, 26.0, "transfer", 12.5, false, Some((255, 255, 255, 84)), Action::SelectTab(Tab::Transfer), hits);
         self.draw_ghost_icon_btn(pm, s, ix + iw - 26.0, ctrl_cy - 14.0, 26.0, "more", 13.5, false, Some((255, 255, 255, 92)), Action::SelectTab(Tab::Settings), hits);
     }
@@ -4092,6 +4296,25 @@ impl IslandRenderer {
                 self.draw_line(pm, s, cx - r * 0.82, cy, cx + r * 0.82, cy, col, sw);
                 self.draw_line(pm, s, cx - r * 0.45, cy - r * 0.45, cx + r * 0.45, cy + r * 0.45, col, sw * 0.75);
                 self.draw_line(pm, s, cx + r * 0.45, cy - r * 0.45, cx - r * 0.45, cy + r * 0.45, col, sw * 0.75);
+            }
+            "bell" => {
+                let mut pb = PathBuilder::new();
+                pb.move_to((cx - r * 0.56) * s, (cy + r * 0.34) * s);
+                pb.line_to((cx - r * 0.46) * s, (cy - r * 0.16) * s);
+                pb.cubic_to(
+                    (cx - r * 0.42) * s,
+                    (cy - r * 0.66) * s,
+                    (cx + r * 0.42) * s,
+                    (cy - r * 0.66) * s,
+                    (cx + r * 0.46) * s,
+                    (cy - r * 0.16) * s,
+                );
+                pb.line_to((cx + r * 0.56) * s, (cy + r * 0.34) * s);
+                if let Some(p) = pb.finish() {
+                    stroke_path(pm, &p, col, sw * s);
+                }
+                self.draw_line(pm, s, cx - r * 0.72, cy + r * 0.36, cx + r * 0.72, cy + r * 0.36, col, sw);
+                self.fill_circle(pm, s, cx, cy + r * 0.66, (r * 0.19).max(1.2), col);
             }
             _ => {}
         }
