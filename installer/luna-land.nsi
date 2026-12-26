@@ -2,7 +2,7 @@ Unicode true
 !include "MUI2.nsh"
 
 Name "Luna Land"
-OutFile "..\target\release\Luna-Land-0.2.3-x64-Setup.exe"
+OutFile "..\target\release\Luna-Land-0.3.0-x64-Setup.exe"
 InstallDir "$LOCALAPPDATA\Programs\Luna Land"
 RequestExecutionLevel user
 SetCompressor /SOLID lzma
@@ -34,6 +34,9 @@ Section "Install"
   Sleep 300
 
   DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "LunareDynamicIsland"
+  DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "ReyLand"
+  DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run" "LunaLand"
+  DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run" "ReyLand"
   DeleteRegKey HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\LunareDynamicIsland"
   Delete "$SMPROGRAMS\Lunare Dynamic Island.lnk"
   Delete "$DESKTOP\Lunare Dynamic Island.lnk"
@@ -51,7 +54,7 @@ Section "Install"
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "LunaLand" '"$INSTDIR\Luna Land.exe" --background'
 
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\LunaLand" "DisplayName" "Luna Land"
-  WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\LunaLand" "DisplayVersion" "0.2.3"
+  WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\LunaLand" "DisplayVersion" "0.3.0"
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\LunaLand" "Publisher" "Lunare"
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\LunaLand" "DisplayIcon" "$INSTDIR\luna-land.ico"
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\LunaLand" "UninstallString" '"$INSTDIR\Uninstall.exe"'

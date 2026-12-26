@@ -36,7 +36,7 @@ Most Dynamic Island apps on Windows wrap Electron, WebView2, or WPF and sit arou
 
 | Implementation | Idle Private RAM | Idle Working Set | Installer Size | Processes |
 | --- | ---: | ---: | ---: | ---: |
-| Luna Land v0.2.3 (Rust + Win32) | < 5.0 MB | ~1.1 MB | ~1.30 MB | 1 |
+| Luna Land v0.3.0 (Rust + Win32) | < 5.0 MB | ~1.1 MB | ~1.35 MB | 1 |
 | Typical WPF or WinUI 3 islands | 45 to 110 MB | 60 to 140 MB | 15 to 80 MB | 1 to 2 |
 | Typical Electron or WebView2 islands | 150 to 320 MB | 180 to 350 MB | 80 to 160 MB | 4 to 7 |
 
@@ -57,6 +57,14 @@ The built-in Notifications tab (bell icon with a blue unread dot) keeps recent p
 ### Offline phone transfer
 
 You can send files up to 4 GB and two-way text notes between your Windows laptop and iPhone or Android over local Wi-Fi or the built-in Direct Offline Wi-Fi hotspot without internet access. Scanning the QR code once saves the session on your phone, and you can add the phone page directly to your Home Screen as a standalone app.
+
+### Local Voice Type (offline speech-to-text)
+
+Press `Alt+Shift+Space` anywhere in Windows to dictate naturally into any app (WhatsApp, Chrome, Notion, Word, VS Code, or Discord). Powered by an on-demand out-of-process `whisper.cpp` local model (supports Indonesian, English, and 99 languages with zero cloud upload), keeping Luna Land's idle memory under 5 MB RAM.
+
+### Audio output switcher, privacy dots, and multi-monitor
+
+Switch between Speakers, Bluetooth TWS/Headsets, and Monitor HDMI audio in 1 click inside the island, with automatic iPhone-style device connect popups (including Bluetooth battery level when reported by Windows). Active microphone and camera indicators glow gently like macOS, and Display Monitor settings let you pin the island to Primary, Monitor 1..N, or Follow Cursor.
 
 ### System HUD and quick tools
 

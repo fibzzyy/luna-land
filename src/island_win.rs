@@ -3,7 +3,7 @@ mod imp {
     use std::collections::HashMap;
     use std::ffi::c_void;
     use std::path::{Path, PathBuf};
-    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
     use std::sync::mpsc::{self, Receiver, Sender};
     use std::sync::{Arc, Condvar, Mutex};
     use std::time::{Duration, Instant};
@@ -28,11 +28,11 @@ mod imp {
         HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent,
     };
     use windows_sys::Win32::UI::HiDpi::{
-        DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForWindow,
-        SetProcessDpiAwarenessContext,
+        DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
     };
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-        GetKeyState, SetFocus, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
+        GetKeyState, MOD_ALT, MOD_NOREPEAT, MOD_SHIFT, RegisterHotKey, SetFocus, TME_LEAVE,
+        TRACKMOUSEEVENT, TrackMouseEvent, UnregisterHotKey,
     };
     use windows_sys::Win32::UI::Shell::{
         DragAcceptFiles, DragFinish, DragQueryFileW, HDROP, NIF_ICON, NIF_MESSAGE, NIF_TIP,
@@ -42,20 +42,21 @@ mod imp {
         AppendMenuW, CS_DBLCLKS, CallNextHookEx, CreatePopupMenu, CreateWindowExW,
         DEVICE_NOTIFY_WINDOW_HANDLE, DefWindowProcW, DestroyMenu, DestroyWindow, DispatchMessageW,
         EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_SHOW, EVENT_SYSTEM_FOREGROUND, FindWindowW,
-        GWL_EXSTYLE, GWLP_USERDATA, GetCursorPos, GetMessageW, GetSystemMetrics, GetWindowLongPtrW,
+        GWL_EXSTYLE, GWLP_USERDATA, GetCursorPos, GetMessageW, GetWindowLongPtrW,
         GetWindowLongW, HHOOK, HWND_TOPMOST, IDC_ARROW, IDC_HAND, IsWindowVisible, KBDLLHOOKSTRUCT,
         KillTimer, LoadCursorW, LoadIconW, MF_CHECKED, MF_SEPARATOR, MF_STRING, MSG,
         PBT_APMPOWERSTATUSCHANGE, PBT_POWERSETTINGCHANGE, PostMessageW, PostQuitMessage,
-        RegisterClassExW, SM_CXSCREEN, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE,
-        SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SetCursor, SetForegroundWindow, SetTimer,
-        SetWindowLongPtrW, SetWindowLongW, SetWindowPos, SetWindowsHookExW, ShowWindow,
+        RegisterClassExW, RegisterWindowMessageW, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE,
+        SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SetCursor, SetForegroundWindow,
+        SetTimer, SetWindowLongPtrW, SetWindowLongW, SetWindowPos, SetWindowsHookExW, ShowWindow,
         TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu,
         TranslateMessage, ULW_ALPHA, UnhookWindowsHookEx, UpdateLayeredWindow, WH_KEYBOARD_LL,
-        WINDOWPOS, WINEVENT_OUTOFCONTEXT, WM_ACTIVATE, WM_APP, WM_CHAR, WM_DESTROY, WM_DPICHANGED,
-        WM_DROPFILES, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
-        WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_POWERBROADCAST, WM_RBUTTONUP,
-        WM_SETCURSOR, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WM_WINDOWPOSCHANGING, WNDCLASSEXW,
-        WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+        WINDOWPOS, WINEVENT_OUTOFCONTEXT, WM_ACTIVATE, WM_APP, WM_CHAR, WM_DESTROY,
+        WM_DISPLAYCHANGE, WM_DPICHANGED, WM_DROPFILES, WM_HOTKEY, WM_KEYDOWN, WM_KEYUP,
+        WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE,
+        WM_MOUSEWHEEL, WM_POWERBROADCAST, WM_RBUTTONUP, WM_SETCURSOR, WM_SETTINGCHANGE,
+        WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WM_WINDOWPOSCHANGING, WNDCLASSEXW, WS_EX_LAYERED,
+        WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
     };
     use windows_sys::w;
 
@@ -69,7 +70,7 @@ mod imp {
         ACTIVE_W, Action, AgentActivity, CanvasMode, DownloadView, HitTarget, HudKind,
         IslandRenderer, IslandViewModel, LYRIC_PILL_H, MINI_ACTIVE_H, MINI_ACTIVE_W, PingStatus,
         ShelfFileView, ShelfNoteView, Tab, TextFieldId, ToastState, UpdateBannerState,
-        UpdateStatus, decode_album_cover,
+        UpdateStatus, VoiceUiState, decode_album_cover,
     };
     use crate::shared::{
         Note, Shared, add_local_file, materialize_named_file, persist_library, persist_notes,
@@ -82,13 +83,18 @@ mod imp {
     use crate::win_audio;
     use crate::win_media::{MediaSnapshot, request_media_poll};
     use crate::win_system::{
-        CpuSampler, battery_status, capture_fullscreen_png, clipboard_get_text,
-        clipboard_set_files, clipboard_set_text, extract_otp, is_autostart_enabled,
+        CpuSampler, MonitorRect, battery_status, capture_fullscreen_png, clipboard_get_text,
+        clipboard_set_files, clipboard_set_text, enumerate_monitors, extract_otp,
         is_fullscreen_app_active, is_top_edge_covered, local_time, lock_workstation,
-        memory_metrics, pick_open_files, pick_save_file, ping_host, restart_system,
-        sample_system_stats, send_snip_hotkey, send_vk, set_autostart_enabled, shell_open,
+        memory_metrics, monitor_dpi_scale, pick_open_files, pick_save_file, ping_host,
+        query_privacy_usage, resolve_target_monitor, restart_system, sample_system_stats,
+        send_ctrl_v, send_snip_hotkey, send_vk, set_autostart_enabled, shell_open,
         shutdown_system, sleep_system, start_file_drag_out, suppress_legacy_osd_window,
-        suppress_osd_hwnd, trim_working_set, wide,
+        suppress_osd_hwnd, sync_autostart_entry, trim_working_set, wide,
+    };
+    use crate::win_voice::{
+        VoiceRecorder, install_local_ai, is_local_ai_ready, transcribe_wav_local,
+        write_pcm16_mono_wav,
     };
 
     const TIMER_SECOND: usize = 2;
@@ -110,11 +116,16 @@ mod imp {
     const WM_OSD_INTERCEPTED: u32 = WM_APP + 17;
     const WM_FOREGROUND_CHANGED: u32 = WM_APP + 18;
 
+    const HOTKEY_VOICE: i32 = 1;
+    const PBT_APMRESUMESUSPEND: u32 = 0x0007;
+    const PBT_APMRESUMEAUTOMATIC: u32 = 0x0012;
+
     const MA_NOACTIVATE: isize = 3;
     const MA_ACTIVATE: isize = 1;
 
     static HOOK_TARGET_HWND: AtomicUsize = AtomicUsize::new(0);
     static HOOK_HUD_ENABLED: AtomicBool = AtomicBool::new(true);
+    static TASKBAR_CREATED_MSG: AtomicU32 = AtomicU32::new(0);
 
     unsafe extern "system" fn low_level_kbd_proc(
         code: i32,
@@ -182,6 +193,9 @@ mod imp {
         UpdateFinished(Result<String, String>),
         DirectApReady(Result<crate::win_wifidirect::DirectApInfo, String>),
         PingDone(Result<u32, String>),
+        VoiceInstallProgress(u8, String),
+        VoiceInstallDone(Result<(), String>),
+        VoiceTranscribed(Result<String, String>),
     }
 
     struct Host {
@@ -256,6 +270,11 @@ mod imp {
         expanded_at: Instant,
         last_click: Option<(Instant, i32, i32)>,
         pending_file_drag: Option<(String, String, f32, f32)>,
+        target_monitor: MonitorRect,
+        last_audio_device_id: Option<String>,
+        voice_recorder: Option<VoiceRecorder>,
+        voice_started_at: Option<Instant>,
+        voice_hotkey_registered: bool,
     }
 
     pub fn notify_agent_ipc() {
@@ -293,10 +312,19 @@ mod imp {
         }
 
         let cfg = app.config.lock().unwrap().clone();
-        if is_autostart_enabled() != cfg.auto_start {
-            let _ = set_autostart_enabled(cfg.auto_start);
-        }
+        sync_autostart_entry(cfg.auto_start);
+        let monitors = enumerate_monitors();
+        let initial_mon = resolve_target_monitor(&cfg.monitor_mode, None);
         let mut vm = IslandViewModel::new(cfg);
+        vm.monitor_count = monitors.len().max(1);
+        vm.voice_ai_ready = is_local_ai_ready(&app.directory);
+        vm.audio_outputs = win_audio::list_audio_outputs();
+        let initial_audio_id = vm
+            .audio_outputs
+            .iter()
+            .find(|d| d.is_default)
+            .map(|d| d.id.clone());
+        vm.privacy = query_privacy_usage();
         vm.phone_port = app.phone_port.load(std::sync::atomic::Ordering::SeqCst);
         vm.addresses = app.addresses.iter().map(|a| a.to_string()).collect();
         vm.selected_ip = app
@@ -375,6 +403,11 @@ mod imp {
             expanded_at: Instant::now(),
             last_click: None,
             pending_file_drag: None,
+            target_monitor: initial_mon,
+            last_audio_device_id: initial_audio_id,
+            voice_recorder: None,
+            voice_started_at: None,
+            voice_hotkey_registered: false,
         });
 
         host.sync_library_from_shared(false);
@@ -382,6 +415,7 @@ mod imp {
 
         unsafe {
             let hinst = GetModuleHandleW(std::ptr::null());
+            TASKBAR_CREATED_MSG.store(RegisterWindowMessageW(w!("TaskbarCreated")), Ordering::Relaxed);
             let cls_name = w!("LunareDynamicIslandClass");
             let wc = WNDCLASSEXW {
                 cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
@@ -418,10 +452,7 @@ mod imp {
                 return Err(std::io::Error::other("CreateWindowExW failed"));
             }
             host.hwnd = hwnd;
-            let dpi = GetDpiForWindow(hwnd);
-            if dpi > 0 {
-                host.dpi_scale = (dpi as f32) / 96.0;
-            }
+            host.dpi_scale = monitor_dpi_scale(&host.target_monitor, hwnd);
             let hwnd_raw = hwnd as usize;
             std::thread::spawn(move || {
                 SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
@@ -489,6 +520,8 @@ mod imp {
                 DEVICE_NOTIFY_WINDOW_HANDLE,
             );
             h.prev_charging = Some(h.vm.battery_charging);
+            h.voice_hotkey_registered =
+                RegisterHotKey(hwnd, HOTKEY_VOICE, MOD_ALT | MOD_SHIFT | MOD_NOREPEAT, 0x20) != 0;
             h.add_tray_icon(hinst);
             h.drain_agent_queue();
             h.update_peek_state();
@@ -529,6 +562,10 @@ mod imp {
             if reclaimed.bright_notify != 0 {
                 let _ = UnregisterPowerSettingNotification(reclaimed.bright_notify);
             }
+            if reclaimed.voice_hotkey_registered {
+                let _ = UnregisterHotKey(reclaimed.hwnd, HOTKEY_VOICE);
+            }
+            reclaimed.voice_recorder = None;
             reclaimed.vsync_stop.store(true, Ordering::Release);
             reclaimed.ensure_anim_timer(false);
             reclaimed.vsync_ctrl.1.notify_all();
@@ -585,7 +622,7 @@ mod imp {
             }
             let currently_mini = self.vm.peek_retracted && !self.vm.expanded;
             if currently_mini {
-                let top_covered = is_top_edge_covered(self.hwnd);
+                let top_covered = is_top_edge_covered(self.hwnd, Some(self.target_monitor));
                 self.mini_override = if top_covered { Some(false) } else { None };
                 self.vm.peek_retracted = false;
                 self.renderer.invalidate_compact();
@@ -644,7 +681,7 @@ mod imp {
             if self.hidden_for_fullscreen {
                 return;
             }
-            let top_covered = is_top_edge_covered(self.hwnd);
+            let top_covered = is_top_edge_covered(self.hwnd, Some(self.target_monitor));
             if self.mini_override == Some(false) && !top_covered {
                 self.mini_override = None;
             }
@@ -845,12 +882,145 @@ mod imp {
             let hwnd_raw = self.hwnd as usize;
             let _ = std::thread::Builder::new()
                 .name("upd-auto".into())
-                .stack_size(128 * 1024)
+                .stack_size(512 * 1024)
                 .spawn(move || {
                     let res = check_latest_release(&repo);
                     let _ = tx.send(BgEvent::AutoUpdateChecked(res));
                     unsafe { PostMessageW(hwnd_raw as HWND, WM_BG_EVENT, 0, 0) };
                 });
+        }
+
+        fn refresh_target_monitor(&mut self, force_repaint: bool) {
+            let monitors = enumerate_monitors();
+            self.vm.monitor_count = monitors.len().max(1);
+            let cursor_pt = if self.vm.config.monitor_mode == "cursor" {
+                let mut pt = POINT { x: 0, y: 0 };
+                unsafe { GetCursorPos(&mut pt) };
+                Some((pt.x, pt.y))
+            } else {
+                None
+            };
+            let next_mon = resolve_target_monitor(&self.vm.config.monitor_mode, cursor_pt);
+            let next_dpi = monitor_dpi_scale(&next_mon, self.hwnd);
+            let changed = next_mon != self.target_monitor || (next_dpi - self.dpi_scale).abs() > 0.01;
+            self.target_monitor = next_mon;
+            if changed {
+                self.dpi_scale = next_dpi;
+                self.release_dib_cache();
+                self.renderer.invalidate_all();
+                self.paint_frame();
+            } else if force_repaint {
+                self.paint_frame();
+            }
+        }
+
+        fn start_voice_ai_install(&mut self) {
+            if matches!(self.vm.voice_state, VoiceUiState::Installing { .. }) {
+                return;
+            }
+            self.vm.voice_state = VoiceUiState::Installing {
+                pct: 1,
+                stage: "engine".into(),
+            };
+            self.renderer.invalidate_all();
+            self.ensure_anim_timer(true);
+            self.paint_frame();
+            let dir = self.app.directory.clone();
+            let tx = self.bg_tx.clone();
+            let hwnd_raw = self.hwnd as usize;
+            std::thread::spawn(move || {
+                let tx_p = tx.clone();
+                let res = install_local_ai(&dir, move |pct, stage| {
+                    let _ = tx_p.send(BgEvent::VoiceInstallProgress(pct, stage.to_string()));
+                    unsafe { PostMessageW(hwnd_raw as HWND, WM_BG_EVENT, 0, 0) };
+                });
+                let _ = tx.send(BgEvent::VoiceInstallDone(res));
+                unsafe { PostMessageW(hwnd_raw as HWND, WM_BG_EVENT, 0, 0) };
+            });
+        }
+
+        fn toggle_voice_type(&mut self) {
+            let en = self.vm.config.is_en();
+            if matches!(
+                self.vm.voice_state,
+                VoiceUiState::Transcribing | VoiceUiState::Installing { .. }
+            ) {
+                return;
+            }
+            if let Some(rec) = self.voice_recorder.take() {
+                self.voice_started_at = None;
+                self.vm.voice_state = VoiceUiState::Transcribing;
+                self.renderer.invalidate_all();
+                self.ensure_anim_timer(true);
+                self.paint_frame();
+
+                let dir = self.app.directory.clone();
+                let lang = self.vm.voice_lang;
+                let tx = self.bg_tx.clone();
+                let hwnd_raw = self.hwnd as usize;
+                std::thread::spawn(move || {
+                    let res = rec.stop_and_take_samples().and_then(|samples| {
+                        if samples.len() < 4000 {
+                            return Err("Recording too short — speak a bit longer.".into());
+                        }
+                        let wav = std::env::temp_dir().join("luna-land-voice.wav");
+                        write_pcm16_mono_wav(&wav, 16_000, &samples)?;
+                        let text = transcribe_wav_local(&dir, &wav, lang);
+                        let _ = std::fs::remove_file(&wav);
+                        text
+                    });
+                    let _ = tx.send(BgEvent::VoiceTranscribed(res));
+                    unsafe { PostMessageW(hwnd_raw as HWND, WM_BG_EVENT, 0, 0) };
+                });
+                return;
+            }
+
+            self.vm.voice_ai_ready = is_local_ai_ready(&self.app.directory);
+            if !self.vm.voice_ai_ready {
+                self.hidden_for_fullscreen = false;
+                unsafe { ShowWindow(self.hwnd, SW_SHOWNOACTIVATE) };
+                self.ensure_topmost();
+                self.vm.active_tab = Tab::Controls;
+                self.vm.control_sub = 2;
+                self.set_expanded(true);
+                self.vm.pinned = true;
+                self.show_notice(if en {
+                    "Click Install Local AI (~86 MB) once to enable offline Voice Type."
+                } else {
+                    "Klik Pasang AI Lokal (~86 MB) sekali untuk mengaktifkan Ketik Suara."
+                });
+                return;
+            }
+
+            match VoiceRecorder::start() {
+                Ok(rec) => {
+                    self.hidden_for_fullscreen = false;
+                    unsafe { ShowWindow(self.hwnd, SW_SHOWNOACTIVATE) };
+                    self.ensure_topmost();
+                    if self.vm.expanded {
+                        self.set_expanded(false);
+                    }
+                    self.vm.toast = None;
+                    self.toast_until = None;
+                    self.vm.hud = None;
+                    self.hud_until = None;
+                    self.vm.peek_retracted = false;
+                    self.voice_recorder = Some(rec);
+                    self.voice_started_at = Some(Instant::now());
+                    self.vm.voice_state = VoiceUiState::Recording {
+                        elapsed_sec: 0.0,
+                        level: 0.08,
+                    };
+                    self.renderer.invalidate_compact();
+                    self.last_anim = Instant::now();
+                    self.ensure_anim_timer(true);
+                    self.paint_frame();
+                }
+                Err(e) => {
+                    self.vm.voice_state = VoiceUiState::Error(e.clone());
+                    self.show_toast("L", "Voice Type", &e);
+                }
+            }
         }
 
         fn maybe_reveal_pending_update(&mut self) {
@@ -1015,11 +1185,14 @@ mod imp {
                     || shared_cfg.auto_break != self.vm.config.auto_break
                     || shared_cfg.auto_lyrics != self.vm.config.auto_lyrics
                     || shared_cfg.focus_minutes != self.vm.config.focus_minutes
+                    || shared_cfg.monitor_mode != self.vm.config.monitor_mode
                 {
                     let focus_changed = shared_cfg.focus_minutes != self.vm.config.focus_minutes;
                     let lyrics_changed = shared_cfg.auto_lyrics != self.vm.config.auto_lyrics;
+                    let monitor_changed = shared_cfg.monitor_mode != self.vm.config.monitor_mode;
                     peek_changed = shared_cfg.auto_peek != self.vm.config.auto_peek
-                        || shared_cfg.notch_mode != self.vm.config.notch_mode;
+                        || shared_cfg.notch_mode != self.vm.config.notch_mode
+                        || monitor_changed;
                     HOOK_HUD_ENABLED.store(shared_cfg.hud_osd, Ordering::Relaxed);
                     self.vm.config = shared_cfg.clone();
                     if focus_changed && !self.vm.timer_running && !self.vm.timer_is_break {
@@ -1041,6 +1214,7 @@ mod imp {
                 self.spawn_media_poll();
             }
             if peek_changed {
+                self.refresh_target_monitor(false);
                 self.update_peek_state();
                 self.ensure_anim_timer(true);
             }
@@ -1421,6 +1595,73 @@ mod imp {
                         };
                         self.paint();
                     }
+                    BgEvent::VoiceInstallProgress(pct, stage) => {
+                        self.vm.voice_state = VoiceUiState::Installing { pct, stage };
+                        self.renderer.invalidate_all();
+                        self.paint_frame();
+                    }
+                    BgEvent::VoiceInstallDone(res) => {
+                        let en = self.vm.config.is_en();
+                        match res {
+                            Ok(()) => {
+                                self.vm.voice_ai_ready = true;
+                                self.vm.voice_state = VoiceUiState::Idle;
+                                self.show_toast(
+                                    "L",
+                                    if en { "Local Voice AI Ready" } else { "AI Suara Lokal Siap" },
+                                    if en {
+                                        "Press Alt+Shift+Space anywhere to dictate."
+                                    } else {
+                                        "Tekan Alt+Shift+Space kapan saja untuk ketik suara."
+                                    },
+                                );
+                            }
+                            Err(e) => {
+                                self.vm.voice_ai_ready = is_local_ai_ready(&self.app.directory);
+                                self.vm.voice_state = VoiceUiState::Error(e.clone());
+                                self.show_toast("L", "Voice AI", &e);
+                            }
+                        }
+                        self.paint();
+                    }
+                    BgEvent::VoiceTranscribed(res) => {
+                        let en = self.vm.config.is_en();
+                        match res {
+                            Ok(text) if !text.trim().is_empty() => {
+                                self.vm.voice_state = VoiceUiState::Idle;
+                                self.vm.voice_last_text = Some(text.clone());
+                                self.vm.voice_history.retain(|v| v != &text);
+                                self.vm.voice_history.insert(0, text.clone());
+                                self.vm.voice_history.truncate(10);
+                                self.vm.clips.retain(|c| c != &text);
+                                self.vm.clips.insert(0, text.clone());
+                                self.vm.clips.truncate(10);
+                                if clipboard_set_text(&text) {
+                                    std::thread::sleep(Duration::from_millis(35));
+                                    send_ctrl_v();
+                                }
+                                self.show_toast(
+                                    "AI",
+                                    if en { "Voice Typed" } else { "Ketik Suara" },
+                                    &text,
+                                );
+                            }
+                            Ok(_) => {
+                                self.vm.voice_state = VoiceUiState::Idle;
+                                self.show_toast(
+                                    "L",
+                                    "Voice Type",
+                                    if en { "No speech detected." } else { "Suara tidak terdeteksi." },
+                                );
+                            }
+                            Err(e) => {
+                                self.vm.voice_state = VoiceUiState::Error(e.clone());
+                                self.show_toast("L", "Voice Type", &e);
+                            }
+                        }
+                        self.ensure_anim_timer(true);
+                        self.paint();
+                    }
                 }
             }
         }
@@ -1510,8 +1751,12 @@ mod imp {
         }
 
         fn sync_fullscreen_and_zorder(&mut self) -> bool {
-            if self.vm.config.fullscreen_auto_hide && !self.vm.expanded && !self.dialog_open {
-                let fs = is_fullscreen_app_active(self.hwnd);
+            if self.vm.config.fullscreen_auto_hide
+                && !self.vm.expanded
+                && !self.dialog_open
+                && !self.vm.voice_is_active()
+            {
+                let fs = is_fullscreen_app_active(self.hwnd, Some(self.target_monitor));
                 if fs != self.hidden_for_fullscreen {
                     self.hidden_for_fullscreen = fs;
                     unsafe {
@@ -1541,8 +1786,28 @@ mod imp {
             self.poll_tick = self.poll_tick.wrapping_add(1);
             let now = Instant::now();
 
+            // Boot race-condition resilience: retry tray icon registration if Explorer was still starting
+            if !self.tray_added {
+                let hinst = unsafe { GetModuleHandleW(std::ptr::null()) };
+                self.add_tray_icon(hinst);
+            }
+            // Startup grace period: keep asserting topmost and monitor placement during Windows login fade-in
+            if self.poll_tick <= 15 && !self.hidden_for_fullscreen {
+                self.refresh_target_monitor(false);
+                self.ensure_topmost();
+            }
+
             if self.sync_fullscreen_and_zorder() {
                 return;
+            }
+
+            // Follow-cursor multi-monitor tracking (only while collapsed so clicks never jump)
+            if self.vm.config.monitor_mode == "cursor"
+                && !self.vm.expanded
+                && !self.vm.hovered_capsule
+                && !self.vm.has_overlay()
+            {
+                self.refresh_target_monitor(false);
             }
 
             let mut need_paint = false;
@@ -1614,6 +1879,32 @@ mod imp {
                         self.ensure_anim_timer(true);
                     }
                     need_paint = true;
+                }
+                let next_priv = query_privacy_usage();
+                if next_priv != self.vm.privacy {
+                    self.vm.privacy = next_priv;
+                    self.ensure_anim_timer(true);
+                    need_paint = true;
+                }
+                if let Some(cur_dev) = win_audio::current_default_audio_output() {
+                    if self.last_audio_device_id.as_deref() != Some(cur_dev.id.as_str()) {
+                        let had_prev = self.last_audio_device_id.is_some();
+                        self.last_audio_device_id = Some(cur_dev.id.clone());
+                        if self.vm.expanded && self.vm.active_tab == Tab::Controls && self.vm.control_sub == 1 {
+                            self.vm.audio_outputs = win_audio::list_audio_outputs();
+                            need_paint = true;
+                        }
+                        if had_prev && self.vm.config.hud_osd && !self.vm.expanded {
+                            self.show_hud(
+                                HudKind::AudioDevice {
+                                    name: cur_dev.name,
+                                    battery_pct: cur_dev.battery_pct,
+                                    is_bluetooth: cur_dev.is_bluetooth,
+                                },
+                                2800,
+                            );
+                        }
+                    }
                 }
             }
 
@@ -1747,10 +2038,32 @@ mod imp {
                 self.vel_y = 0.0;
             }
 
+            let recording_voice = self.voice_recorder.is_some();
             let animating_media = self.vm.media.available
                 && self.vm.media.playing
                 && !self.hidden_for_fullscreen;
             let mut eq_due = false;
+            if recording_voice {
+                self.vm.eq_phase += total_dt * 5.2;
+                let elapsed = self
+                    .voice_started_at
+                    .map(|t| t.elapsed().as_secs_f32())
+                    .unwrap_or(0.0);
+                let lvl = self
+                    .voice_recorder
+                    .as_ref()
+                    .map(|r| r.current_level())
+                    .unwrap_or(0.0);
+                self.vm.voice_state = VoiceUiState::Recording {
+                    elapsed_sec: elapsed,
+                    level: lvl,
+                };
+                if now.duration_since(self.last_eq_paint) >= Duration::from_millis(28) {
+                    self.last_eq_paint = now;
+                    eq_due = true;
+                    self.renderer.invalidate_compact();
+                }
+            }
             if animating_media {
                 self.vm.eq_phase += total_dt * 5.2;
                 let elapsed = now.duration_since(self.media_fetched).as_secs_f64();
@@ -1812,7 +2125,7 @@ mod imp {
                 self.paint_frame();
             }
 
-            if settled && !animating_media {
+            if settled && !animating_media && !recording_voice {
                 self.ensure_anim_timer(false);
             }
         }
@@ -1935,8 +2248,11 @@ mod imp {
                     &mut self.hits,
                 );
 
-                let screen_w = GetSystemMetrics(SM_CXSCREEN);
-                let dst_pt = POINT { x: (screen_w - px_w) / 2, y: 0 };
+                let mon = self.target_monitor;
+                let dst_pt = POINT {
+                    x: mon.left + (mon.width() - px_w) / 2,
+                    y: mon.top,
+                };
                 let sz = SIZE { cx: px_w, cy: px_h };
                 let src_pt = POINT { x: 0, y: 0 };
                 let blend = BLENDFUNCTION {
@@ -2415,9 +2731,55 @@ mod imp {
                     self.vm.control_sub = s;
                     if s == 0 {
                         self.vm.sys = sample_system_stats(&mut self.cpu_sampler);
-                    } else if s == 3 {
+                    } else if s == 1 {
+                        self.vm.audio_outputs = win_audio::list_audio_outputs();
+                    } else if s == 2 {
+                        self.vm.voice_ai_ready = is_local_ai_ready(&self.app.directory);
+                    } else if s == 4 {
                         let _ = self.refresh_downloads(false);
                     }
+                }
+                Action::SelectAudioOutput(id) => {
+                    if win_audio::set_default_audio_output(&id) {
+                        self.last_audio_device_id = Some(id.clone());
+                        self.vm.audio_outputs = win_audio::list_audio_outputs();
+                        if let Some(dev) = self.vm.audio_outputs.iter().find(|d| d.id == id) {
+                            let msg = if en {
+                                format!("Output: {}", dev.name)
+                            } else {
+                                format!("Audio: {}", dev.name)
+                            };
+                            self.show_notice(msg);
+                        }
+                    } else {
+                        self.show_notice(if en {
+                            "Failed switching audio output."
+                        } else {
+                            "Gagal mengganti output audio."
+                        });
+                    }
+                }
+                Action::RefreshAudioOutputs => {
+                    self.vm.audio_outputs = win_audio::list_audio_outputs();
+                }
+                Action::ToggleVoiceType => {
+                    self.toggle_voice_type();
+                    return;
+                }
+                Action::InstallVoiceAi => {
+                    self.start_voice_ai_install();
+                    return;
+                }
+                Action::CycleVoiceLang => {
+                    self.vm.voice_lang = match self.vm.voice_lang {
+                        "auto" => "id",
+                        "id" => "en",
+                        _ => "auto",
+                    };
+                }
+                Action::ClearVoiceHistory => {
+                    self.vm.voice_history.clear();
+                    self.vm.voice_last_text = None;
                 }
                 Action::RunPingTest => {
                     self.vm.ping_status = PingStatus::Testing;
@@ -2560,6 +2922,21 @@ mod imp {
                     self.save_config();
                     self.ensure_anim_timer(true);
                 }
+                Action::CycleMonitorMode => {
+                    let count = enumerate_monitors().len().max(1);
+                    let mut opts: Vec<String> = vec!["primary".into()];
+                    for idx in 1..=count {
+                        opts.push(idx.to_string());
+                    }
+                    opts.push("cursor".into());
+                    let cur_pos = opts
+                        .iter()
+                        .position(|m| m == &self.vm.config.monitor_mode)
+                        .unwrap_or(0);
+                    self.vm.config.monitor_mode = opts[(cur_pos + 1) % opts.len()].clone();
+                    self.save_config();
+                    self.refresh_target_monitor(true);
+                }
                 Action::ToggleAutoPeek => {
                     self.vm.config.auto_peek = !self.vm.config.auto_peek;
                     self.save_config();
@@ -2658,6 +3035,14 @@ mod imp {
                     }
                     self.vm.update_banner = None;
                     self.ensure_anim_timer(true);
+                }
+                Action::OpenGithub => {
+                    let _ = shell_open("https://github.com/fibzzyy/luna-land");
+                    return;
+                }
+                Action::OpenGithubIssues => {
+                    let _ = shell_open("https://github.com/fibzzyy/luna-land/issues");
+                    return;
                 }
                 Action::OpenSupport => {
                     let _ = shell_open("https://sociabuzz.com/aezrayt/tribe");
@@ -3090,7 +3475,9 @@ mod imp {
                     return 0;
                 }
                 if !host.vm.expanded && (was_pressed || host.is_inside_capsule(lx, ly)) {
-                    if host.vm.tour_step.is_some() || host.vm.update_banner.is_some() {
+                    if host.voice_recorder.is_some() {
+                        host.toggle_voice_type();
+                    } else if host.vm.tour_step.is_some() || host.vm.update_banner.is_some() {
                     } else if host.vm.toast.is_some() {
                         host.vm.toast = None;
                         host.toast_until = None;
@@ -3391,9 +3778,25 @@ mod imp {
                 }
                 return 0;
             }
+            WM_HOTKEY => {
+                if wparam == HOTKEY_VOICE as usize {
+                    host.toggle_voice_type();
+                }
+                return 0;
+            }
+            WM_DISPLAYCHANGE | WM_SETTINGCHANGE => {
+                host.refresh_target_monitor(true);
+                host.sync_fullscreen_and_zorder();
+                return 0;
+            }
             WM_POWERBROADCAST => {
                 let ev = wparam as u32;
-                if ev == PBT_APMPOWERSTATUSCHANGE {
+                if ev == PBT_APMRESUMEAUTOMATIC || ev == PBT_APMRESUMESUSPEND {
+                    host.hidden_for_fullscreen = false;
+                    host.refresh_target_monitor(true);
+                    unsafe { ShowWindow(hwnd, SW_SHOWNOACTIVATE) };
+                    host.ensure_topmost();
+                } else if ev == PBT_APMPOWERSTATUSCHANGE {
                     host.check_charger_event();
                 } else if ev == PBT_POWERSETTINGCHANGE && lparam != 0 {
                     let pbs = unsafe { &*(lparam as *const POWERBROADCAST_SETTING) };
@@ -3450,7 +3853,17 @@ mod imp {
                 unsafe { PostQuitMessage(0) };
                 return 0;
             }
-            _ => {}
+            other => {
+                let tb_msg = TASKBAR_CREATED_MSG.load(Ordering::Relaxed);
+                if tb_msg != 0 && other == tb_msg {
+                    host.tray_added = false;
+                    let hinst = unsafe { GetModuleHandleW(std::ptr::null()) };
+                    host.add_tray_icon(hinst);
+                    host.refresh_target_monitor(true);
+                    host.ensure_topmost();
+                    return 0;
+                }
+            }
         }
 
         unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
@@ -3771,6 +4184,72 @@ pub fn render_preview_suite(out_dir: &std::path::Path) -> std::io::Result<()> {
     vm.cur_h = eh;
     vm.cur_r = er;
     save_shot(&mut renderer, &vm, &mut hits, "06g-notifications-tab.png")?;
+
+    // v0.3.0 previews: Audio Device HUD, Voice Type Recording Pill, Audio Switcher tab, Voice Type tab
+    vm.expanded = false;
+    vm.hud = Some(HudKind::AudioDevice {
+        name: "AirPods Pro".into(),
+        battery_pct: Some(86),
+        is_bluetooth: true,
+    });
+    let (cw, ch) = vm.compact_base_size();
+    vm.cur_w = cw;
+    vm.cur_h = ch;
+    vm.cur_r = ch * 0.5;
+    save_shot(&mut renderer, &vm, &mut hits, "11-audio-device-hud.png")?;
+
+    vm.hud = None;
+    vm.voice_state = crate::island_ui::VoiceUiState::Recording {
+        elapsed_sec: 4.0,
+        level: 0.72,
+    };
+    vm.eq_phase = 2.4;
+    let (cw, ch) = vm.compact_base_size();
+    vm.cur_w = cw;
+    vm.cur_h = ch;
+    vm.cur_r = ch * 0.5;
+    save_shot(&mut renderer, &vm, &mut hits, "12-voice-recording-pill.png")?;
+
+    vm.voice_state = crate::island_ui::VoiceUiState::Idle;
+    vm.expanded = true;
+    vm.active_tab = Tab::Controls;
+    vm.control_sub = 1;
+    vm.audio_outputs = vec![
+        crate::win_audio::AudioOutputDevice {
+            id: "bt-1".into(),
+            name: "AirPods Pro".into(),
+            is_default: true,
+            is_bluetooth: true,
+            battery_pct: Some(86),
+        },
+        crate::win_audio::AudioOutputDevice {
+            id: "spk-1".into(),
+            name: "Realtek High Definition Audio".into(),
+            is_default: false,
+            is_bluetooth: false,
+            battery_pct: None,
+        },
+        crate::win_audio::AudioOutputDevice {
+            id: "mon-1".into(),
+            name: "LG UltraGear HDMI".into(),
+            is_default: false,
+            is_bluetooth: false,
+            battery_pct: None,
+        },
+    ];
+    let (ew, eh, er) = vm.expanded_size();
+    vm.cur_w = ew;
+    vm.cur_h = eh;
+    vm.cur_r = er;
+    save_shot(&mut renderer, &vm, &mut hits, "13-controls-audio-switcher.png")?;
+
+    vm.control_sub = 2;
+    vm.voice_ai_ready = true;
+    vm.voice_history = vec![
+        "Halo semuanya, ini fitur ketik suara lokal di Luna Land v0.3.0.".into(),
+        "Press Alt+Shift+Space to dictate directly into any Windows app.".into(),
+    ];
+    save_shot(&mut renderer, &vm, &mut hits, "14-controls-voice-type.png")?;
 
     crate::app_win::render_app_previews(out_dir)?;
 

@@ -1,5 +1,34 @@
 use serde::Serialize;
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MonitorRect {
+    pub index: usize,
+    pub left: i32,
+    pub top: i32,
+    pub right: i32,
+    pub bottom: i32,
+    pub is_primary: bool,
+}
+
+impl MonitorRect {
+    pub fn width(&self) -> i32 {
+        (self.right - self.left).max(320)
+    }
+
+    #[allow(dead_code)]
+    pub fn height(&self) -> i32 {
+        (self.bottom - self.top).max(240)
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PrivacyUsage {
+    pub mic_in_use: bool,
+    pub mic_app: Option<String>,
+    pub cam_in_use: bool,
+    pub cam_app: Option<String>,
+}
+
 #[derive(Clone, Copy, Debug, Default, Serialize)]
 pub struct MemoryMetrics {
     pub private_bytes: u64,
@@ -81,20 +110,28 @@ pub fn extract_otp(text: &str) -> Option<String> {
 
 #[cfg(windows)]
 mod imp {
-    use super::{CpuSampler, LocalTime, MemoryMetrics, SystemGlyph, SystemStats};
+    use super::{CpuSampler, LocalTime, MemoryMetrics, MonitorRect, PrivacyUsage, SystemGlyph, SystemStats};
     use std::ffi::c_void;
     use std::net::{Ipv4Addr, ToSocketAddrs};
     use std::os::windows::process::CommandExt;
     use std::path::PathBuf;
-    use windows_sys::Win32::Foundation::{FILETIME, GlobalFree, HWND, INVALID_HANDLE_VALUE, RECT, SYSTEMTIME};
+    use windows_sys::Win32::Foundation::{
+        FILETIME, GlobalFree, HWND, INVALID_HANDLE_VALUE, LPARAM, POINT, RECT, SYSTEMTIME,
+    };
     use windows_sys::Win32::Graphics::Gdi::{
         ANTIALIASED_QUALITY, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CLIP_DEFAULT_PRECIS,
         CreateCompatibleDC, CreateDIBSection, CreateFontW, DEFAULT_CHARSET, DIB_RGB_COLORS,
-        DeleteDC, DeleteObject, FIXED, GDI_ERROR, GGI_MARK_NONEXISTING_GLYPHS, GGO_GRAY8_BITMAP,
-        GLYPHMETRICS, GetDC, GetGlyphIndicesW, GetGlyphOutlineW, GetMonitorInfoW, MAT2,
-        MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow, OUT_TT_PRECIS, ReleaseDC,
-        SRCCOPY, SelectObject,
+        DeleteDC, DeleteObject, EnumDisplayMonitors, FIXED, GDI_ERROR, GGI_MARK_NONEXISTING_GLYPHS,
+        GGO_GRAY8_BITMAP, GLYPHMETRICS, GetDC, GetGlyphIndicesW, GetGlyphOutlineW, GetMonitorInfoW,
+        HDC, HMONITOR, MAT2, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint,
+        MonitorFromWindow, OUT_TT_PRECIS, ReleaseDC, SRCCOPY, SelectObject,
     };
+    use windows_sys::Win32::System::Registry::{
+        HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_SET_VALUE, REG_BINARY, REG_QWORD, REG_SZ,
+        RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegEnumKeyExW, RegOpenKeyExW,
+        RegQueryValueExW, RegSetValueExW,
+    };
+    use windows_sys::Win32::UI::HiDpi::{GetDpiForMonitor, GetDpiForWindow, MDT_EFFECTIVE_DPI};
     use windows_sys::Win32::NetworkManagement::IpHelper::{
         ICMP_ECHO_REPLY, IcmpCloseHandle, IcmpCreateFile, IcmpSendEcho,
     };
@@ -383,6 +420,7 @@ mod imp {
                 | "TaskSwitcherOverlayWnd"
                 | "ForegroundStaging"
                 | "Windows.UI.Core.CoreWindow"
+                | "Windows.UI.Input.InputSite.WindowClass"
                 | "Shell_InputSwitchTopLevelWindow"
                 | "TopLevelWindowForOverflowXamlIsland"
                 | "Xaml_WindowedPopupClass"
@@ -390,17 +428,273 @@ mod imp {
                 | "Shell_Dim"
                 | "LivePreview"
                 | "EdgeUiInputTopWndClass"
+                | "LockScreenBackstopFrame"
+                | "DummyDWMListenerWindow"
+                | "ControlCenterWindow"
+                | "PopupHost"
+                | "ThumbnailDeviceHelperWnd"
         )
     }
 
-    pub fn is_fullscreen_app_active(self_hwnd: HWND) -> bool {
-        unsafe {
-            let mut state = 0i32;
-            if SHQueryUserNotificationState(&mut state) == 0
-                && (state == QUNS_RUNNING_D3D_FULL_SCREEN || state == QUNS_PRESENTATION_MODE)
-            {
-                return true;
+    pub fn enumerate_monitors() -> Vec<MonitorRect> {
+        unsafe extern "system" fn enum_proc(
+            hmon: HMONITOR,
+            _hdc: HDC,
+            _rc: *mut RECT,
+            data: LPARAM,
+        ) -> i32 {
+            let list = unsafe { &mut *(data as *mut Vec<MonitorRect>) };
+            let mut mi: MONITORINFO = unsafe { std::mem::zeroed() };
+            mi.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+            if unsafe { GetMonitorInfoW(hmon, &mut mi) } != 0 {
+                let r = mi.rcMonitor;
+                let is_primary = (mi.dwFlags & 1) != 0;
+                list.push(MonitorRect {
+                    index: list.len() + 1,
+                    left: r.left,
+                    top: r.top,
+                    right: r.right,
+                    bottom: r.bottom,
+                    is_primary,
+                });
             }
+            1
+        }
+
+        let mut list: Vec<MonitorRect> = Vec::new();
+        unsafe {
+            EnumDisplayMonitors(
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                Some(enum_proc),
+                &mut list as *mut Vec<MonitorRect> as LPARAM,
+            );
+        }
+        // Order primary first, then left-to-right so Monitor 1..N is predictable
+        list.sort_by(|a, b| {
+            b.is_primary
+                .cmp(&a.is_primary)
+                .then_with(|| a.left.cmp(&b.left))
+                .then_with(|| a.top.cmp(&b.top))
+        });
+        for (i, m) in list.iter_mut().enumerate() {
+            m.index = i + 1;
+        }
+        if list.is_empty() {
+            let sw = unsafe { GetSystemMetrics(SM_CXSCREEN) }.max(1024);
+            let sh = unsafe { GetSystemMetrics(SM_CYSCREEN) }.max(768);
+            list.push(MonitorRect {
+                index: 1,
+                left: 0,
+                top: 0,
+                right: sw,
+                bottom: sh,
+                is_primary: true,
+            });
+        }
+        list
+    }
+
+    pub fn resolve_target_monitor(mode: &str, cursor_pt: Option<(i32, i32)>) -> MonitorRect {
+        let monitors = enumerate_monitors();
+        let mode_lc = mode.trim().to_ascii_lowercase();
+        if mode_lc == "cursor" {
+            if let Some((cx, cy)) = cursor_pt {
+                unsafe {
+                    let hmon = MonitorFromPoint(POINT { x: cx, y: cy }, MONITOR_DEFAULTTONEAREST);
+                    let mut mi: MONITORINFO = std::mem::zeroed();
+                    mi.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+                    if GetMonitorInfoW(hmon, &mut mi) != 0 {
+                        let r = mi.rcMonitor;
+                        if let Some(found) = monitors.iter().find(|m| {
+                            m.left == r.left
+                                && m.top == r.top
+                                && m.right == r.right
+                                && m.bottom == r.bottom
+                        }) {
+                            return *found;
+                        }
+                        return MonitorRect {
+                            index: 1,
+                            left: r.left,
+                            top: r.top,
+                            right: r.right,
+                            bottom: r.bottom,
+                            is_primary: (mi.dwFlags & 1) != 0,
+                        };
+                    }
+                }
+            }
+        } else if let Ok(idx) = mode_lc.parse::<usize>() {
+            if idx >= 1 && idx <= monitors.len() {
+                return monitors[idx - 1];
+            }
+        }
+        monitors
+            .iter()
+            .copied()
+            .find(|m| m.is_primary)
+            .unwrap_or(monitors[0])
+    }
+
+    pub fn monitor_dpi_scale(mon: &MonitorRect, fallback_hwnd: HWND) -> f32 {
+        unsafe {
+            let pt = POINT {
+                x: mon.left + mon.width() / 2,
+                y: mon.top + 16,
+            };
+            let hmon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+            if !hmon.is_null() {
+                let mut dx = 96u32;
+                let mut dy = 96u32;
+                if GetDpiForMonitor(hmon, MDT_EFFECTIVE_DPI, &mut dx, &mut dy) == 0 && dx >= 72 {
+                    return (dx as f32 / 96.0).clamp(0.75, 4.0);
+                }
+            }
+            if !fallback_hwnd.is_null() {
+                let dpi = GetDpiForWindow(fallback_hwnd);
+                if dpi >= 72 {
+                    return (dpi as f32 / 96.0).clamp(0.75, 4.0);
+                }
+            }
+        }
+        1.0
+    }
+
+    fn clean_consent_app_name(raw_key: &str) -> String {
+        let mut s = raw_key.replace('#', "\\");
+        if let Some(pos) = s.rfind('\\') {
+            s = s[pos + 1..].to_string();
+        }
+        if let Some(pos) = s.find('_') {
+            // Packaged UWP name like Microsoft.WindowsCamera_8wekyb3d8bbwe
+            let prefix = &s[..pos];
+            if let Some(dot) = prefix.rfind('.') {
+                s = prefix[dot + 1..].to_string();
+            } else {
+                s = prefix.to_string();
+            }
+        }
+        let s = s
+            .trim_end_matches(".exe")
+            .trim_end_matches(".EXE")
+            .trim()
+            .to_string();
+        if s.is_empty() {
+            "App".to_string()
+        } else {
+            let mut chars = s.chars();
+            match chars.next() {
+                Some(first) => format!("{}{}", first.to_uppercase(), chars.as_str()),
+                None => "App".to_string(),
+            }
+        }
+    }
+
+    fn scan_consent_key(subpath: &str) -> Option<String> {
+        let path_w = wide(subpath);
+        let start_w = wide("LastUsedTimeStart");
+        let stop_w = wide("LastUsedTimeStop");
+        unsafe {
+            let mut hroot: HKEY = std::ptr::null_mut();
+            if RegOpenKeyExW(HKEY_CURRENT_USER, path_w.as_ptr(), 0, KEY_READ, &mut hroot) != 0 {
+                return None;
+            }
+            let mut active_app: Option<String> = None;
+            let mut idx = 0u32;
+            let mut name_buf = [0u16; 260];
+            loop {
+                let mut name_len = name_buf.len() as u32;
+                if RegEnumKeyExW(
+                    hroot,
+                    idx,
+                    name_buf.as_mut_ptr(),
+                    &mut name_len,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                ) != 0
+                {
+                    break;
+                }
+                idx += 1;
+                if idx > 128 {
+                    break;
+                }
+                let sub_name = String::from_utf16_lossy(&name_buf[..name_len as usize]);
+                if sub_name.eq_ignore_ascii_case("NonPackaged") {
+                    continue;
+                }
+                let mut hsub: HKEY = std::ptr::null_mut();
+                if RegOpenKeyExW(hroot, name_buf.as_ptr(), 0, KEY_READ, &mut hsub) != 0 {
+                    continue;
+                }
+                let mut start_val: u64 = 0;
+                let mut stop_val: u64 = 1;
+                let mut ty = 0u32;
+                let mut sz = 8u32;
+                let got_start = RegQueryValueExW(
+                    hsub,
+                    start_w.as_ptr(),
+                    std::ptr::null(),
+                    &mut ty,
+                    &mut start_val as *mut u64 as *mut u8,
+                    &mut sz,
+                ) == 0
+                    && ty == REG_QWORD;
+                let mut ty2 = 0u32;
+                let mut sz2 = 8u32;
+                let got_stop = RegQueryValueExW(
+                    hsub,
+                    stop_w.as_ptr(),
+                    std::ptr::null(),
+                    &mut ty2,
+                    &mut stop_val as *mut u64 as *mut u8,
+                    &mut sz2,
+                ) == 0
+                    && ty2 == REG_QWORD;
+                RegCloseKey(hsub);
+                if got_start && start_val > 0 && got_stop && stop_val == 0 {
+                    let clean = clean_consent_app_name(&sub_name);
+                    if !clean.eq_ignore_ascii_case("Luna Land") && !clean.eq_ignore_ascii_case("luna-land") {
+                        active_app = Some(clean);
+                        break;
+                    }
+                }
+            }
+            RegCloseKey(hroot);
+            active_app
+        }
+    }
+
+    pub fn query_privacy_usage() -> PrivacyUsage {
+        let mic_app = scan_consent_key(
+            r"SOFTWARE\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\microphone\NonPackaged",
+        )
+        .or_else(|| {
+            scan_consent_key(
+                r"SOFTWARE\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\microphone",
+            )
+        });
+        let cam_app = scan_consent_key(
+            r"SOFTWARE\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\webcam\NonPackaged",
+        )
+        .or_else(|| {
+            scan_consent_key(
+                r"SOFTWARE\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\webcam",
+            )
+        });
+        PrivacyUsage {
+            mic_in_use: mic_app.is_some(),
+            mic_app,
+            cam_in_use: cam_app.is_some(),
+            cam_app,
+        }
+    }
+
+    pub fn is_fullscreen_app_active(self_hwnd: HWND, target_mon: Option<MonitorRect>) -> bool {
+        unsafe {
             let fg = GetForegroundWindow();
             if fg.is_null() || fg == self_hwnd || IsWindowVisible(fg) == 0 {
                 return false;
@@ -409,6 +703,33 @@ mod imp {
             GetWindowThreadProcessId(fg, &mut fg_pid);
             if fg_pid == GetCurrentProcessId() {
                 return false;
+            }
+            let mut cls = [0u16; 128];
+            let len = GetClassNameW(fg, cls.as_mut_ptr(), cls.len() as i32);
+            if len > 0 {
+                let name = String::from_utf16_lossy(&cls[..len as usize]);
+                if is_windows_shell_overlay_class(&name) {
+                    return false;
+                }
+            }
+            let mon = MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST);
+            let mut mi: MONITORINFO = std::mem::zeroed();
+            mi.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+            if GetMonitorInfoW(mon, &mut mi) == 0 {
+                return false;
+            }
+            let mr = mi.rcMonitor;
+            // On multi-monitor setups, only hide if the fullscreen window is on the SAME monitor as Luna Land
+            if let Some(tm) = target_mon {
+                if mr.left != tm.left || mr.top != tm.top || mr.right != tm.right || mr.bottom != tm.bottom {
+                    return false;
+                }
+            }
+            let mut state = 0i32;
+            if SHQueryUserNotificationState(&mut state) == 0
+                && (state == QUNS_RUNNING_D3D_FULL_SCREEN || state == QUNS_PRESENTATION_MODE)
+            {
+                return true;
             }
             if IsZoomed(fg) != 0 {
                 return false;
@@ -421,30 +742,15 @@ mod imp {
             if (ex_style & (WS_EX_TOOLWINDOW | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE)) != 0 {
                 return false;
             }
-            let mut cls = [0u16; 128];
-            let len = GetClassNameW(fg, cls.as_mut_ptr(), cls.len() as i32);
-            if len > 0 {
-                let name = String::from_utf16_lossy(&cls[..len as usize]);
-                if is_windows_shell_overlay_class(&name) {
-                    return false;
-                }
-            }
             let mut wr: RECT = std::mem::zeroed();
             if GetWindowRect(fg, &mut wr) == 0 {
                 return false;
             }
-            let mon = MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST);
-            let mut mi: MONITORINFO = std::mem::zeroed();
-            mi.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
-            if GetMonitorInfoW(mon, &mut mi) == 0 {
-                return false;
-            }
-            let mr = mi.rcMonitor;
             wr.left <= mr.left && wr.top <= mr.top && wr.right >= mr.right && wr.bottom >= mr.bottom
         }
     }
 
-    pub fn is_top_edge_covered(self_hwnd: HWND) -> bool {
+    pub fn is_top_edge_covered(self_hwnd: HWND, target_mon: Option<MonitorRect>) -> bool {
         unsafe {
             let fg = GetForegroundWindow();
             if fg.is_null() || fg == self_hwnd || IsWindowVisible(fg) == 0 {
@@ -463,13 +769,6 @@ mod imp {
                     return false;
                 }
             }
-            if IsZoomed(fg) != 0 {
-                return true;
-            }
-            let mut wr: RECT = std::mem::zeroed();
-            if GetWindowRect(fg, &mut wr) == 0 {
-                return false;
-            }
             let mon = MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST);
             let mut mi: MONITORINFO = std::mem::zeroed();
             mi.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
@@ -477,6 +776,18 @@ mod imp {
                 return false;
             }
             let mr = mi.rcMonitor;
+            if let Some(tm) = target_mon {
+                if mr.left != tm.left || mr.top != tm.top || mr.right != tm.right || mr.bottom != tm.bottom {
+                    return false;
+                }
+            }
+            if IsZoomed(fg) != 0 {
+                return true;
+            }
+            let mut wr: RECT = std::mem::zeroed();
+            if GetWindowRect(fg, &mut wr) == 0 {
+                return false;
+            }
             let cx = (mr.left + mr.right) / 2;
             wr.top <= mr.top + 14 && wr.left <= cx + 110 && wr.right >= cx - 110
         }
@@ -512,6 +823,15 @@ mod imp {
             keybd_event(key, 0, KEYEVENTF_KEYUP, 0);
             keybd_event(0x10, 0, KEYEVENTF_KEYUP, 0);
             keybd_event(0x5B, 0, KEYEVENTF_KEYUP, 0);
+        }
+    }
+
+    pub fn send_ctrl_v() {
+        unsafe {
+            keybd_event(0x11, 0, 0, 0);
+            keybd_event(0x56, 0, 0, 0);
+            keybd_event(0x56, 0, KEYEVENTF_KEYUP, 0);
+            keybd_event(0x11, 0, KEYEVENTF_KEYUP, 0);
         }
     }
 
@@ -883,52 +1203,183 @@ mod imp {
         }
     }
 
+    const RUN_SUBKEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
+    const STARTUP_APPROVED_SUBKEY: &str =
+        r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run";
+
+    fn read_reg_string(subkey: &str, value_name: &str) -> Option<String> {
+        let k = wide(subkey);
+        let v = wide(value_name);
+        unsafe {
+            let mut hkey: HKEY = std::ptr::null_mut();
+            if RegOpenKeyExW(HKEY_CURRENT_USER, k.as_ptr(), 0, KEY_READ, &mut hkey) != 0 {
+                return None;
+            }
+            let mut buf = [0u16; 520];
+            let mut blen = (buf.len() * 2) as u32;
+            let mut ty = 0u32;
+            let ok = RegQueryValueExW(
+                hkey,
+                v.as_ptr(),
+                std::ptr::null(),
+                &mut ty,
+                buf.as_mut_ptr() as *mut u8,
+                &mut blen,
+            ) == 0
+                && ty == REG_SZ;
+            RegCloseKey(hkey);
+            if !ok {
+                return None;
+            }
+            let chars = (blen as usize / 2).min(buf.len());
+            Some(
+                String::from_utf16_lossy(&buf[..chars])
+                    .trim_end_matches('\0')
+                    .to_string(),
+            )
+        }
+    }
+
+    fn is_startup_approved_disabled(value_name: &str) -> bool {
+        let k = wide(STARTUP_APPROVED_SUBKEY);
+        let v = wide(value_name);
+        unsafe {
+            let mut hkey: HKEY = std::ptr::null_mut();
+            if RegOpenKeyExW(HKEY_CURRENT_USER, k.as_ptr(), 0, KEY_READ, &mut hkey) != 0 {
+                return false;
+            }
+            let mut buf = [0u8; 16];
+            let mut blen = buf.len() as u32;
+            let mut ty = 0u32;
+            let ok = RegQueryValueExW(
+                hkey,
+                v.as_ptr(),
+                std::ptr::null(),
+                &mut ty,
+                buf.as_mut_ptr(),
+                &mut blen,
+            ) == 0
+                && blen >= 1;
+            RegCloseKey(hkey);
+            // Windows Task Manager disables startup items by setting byte 0 to 0x03 (or odd flag)
+            ok && (buf[0] & 0x01) != 0
+        }
+    }
+
+    fn expected_autostart_cmd() -> Option<String> {
+        let exe = std::env::current_exe().ok()?;
+        let s = exe.to_string_lossy();
+        let clean = s.strip_prefix(r"\\?\").unwrap_or(&s);
+        Some(format!("\"{clean}\" --background"))
+    }
+
     pub fn is_autostart_enabled() -> bool {
-        let out = std::process::Command::new("reg.exe")
-            .args([
-                "query",
-                r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run",
-                "/v",
-                "LunaLand",
-            ])
-            .creation_flags(0x0800_0000)
-            .output();
-        out.is_ok_and(|o| o.status.success())
+        let Some(val) = read_reg_string(RUN_SUBKEY, "LunaLand") else {
+            return false;
+        };
+        if val.trim().is_empty() || is_startup_approved_disabled("LunaLand") {
+            return false;
+        }
+        // Verify the registered executable still exists on disk
+        let trimmed = val.trim();
+        let exe_part = if let Some(rest) = trimmed.strip_prefix('"') {
+            rest.split('"').next().unwrap_or("")
+        } else {
+            trimmed.split_whitespace().next().unwrap_or("")
+        };
+        !exe_part.is_empty() && std::path::Path::new(exe_part).is_file()
     }
 
     pub fn set_autostart_enabled(enable: bool) -> bool {
-        if enable {
-            let Ok(exe) = std::env::current_exe() else {
+        let run_k = wide(RUN_SUBKEY);
+        let val_name = wide("LunaLand");
+        let approved_k = wide(STARTUP_APPROVED_SUBKEY);
+
+        unsafe {
+            let mut hrun: HKEY = std::ptr::null_mut();
+            let mut disp = 0u32;
+            if RegCreateKeyExW(
+                HKEY_CURRENT_USER,
+                run_k.as_ptr(),
+                0,
+                std::ptr::null(),
+                0,
+                KEY_SET_VALUE,
+                std::ptr::null(),
+                &mut hrun,
+                &mut disp,
+            ) != 0
+            {
                 return false;
+            }
+            // Clean legacy startup keys so nothing conflicts
+            let legacy1 = wide("LunareDynamicIsland");
+            let legacy2 = wide("ReyLand");
+            let _ = RegDeleteValueW(hrun, legacy1.as_ptr());
+            let _ = RegDeleteValueW(hrun, legacy2.as_ptr());
+
+            let ok = if enable {
+                let Some(cmd) = expected_autostart_cmd() else {
+                    RegCloseKey(hrun);
+                    return false;
+                };
+                let cmd_w = wide(&cmd);
+                let res = RegSetValueExW(
+                    hrun,
+                    val_name.as_ptr(),
+                    0,
+                    REG_SZ,
+                    cmd_w.as_ptr() as *const u8,
+                    (cmd_w.len() * 2) as u32,
+                ) == 0;
+                if res {
+                    // Ensure Windows StartupApproved\Run marks LunaLand enabled (0x02)
+                    let mut happ: HKEY = std::ptr::null_mut();
+                    let mut disp2 = 0u32;
+                    if RegCreateKeyExW(
+                        HKEY_CURRENT_USER,
+                        approved_k.as_ptr(),
+                        0,
+                        std::ptr::null(),
+                        0,
+                        KEY_SET_VALUE,
+                        std::ptr::null(),
+                        &mut happ,
+                        &mut disp2,
+                    ) == 0
+                    {
+                        let enabled_blob: [u8; 12] = [0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+                        let _ = RegSetValueExW(
+                            happ,
+                            val_name.as_ptr(),
+                            0,
+                            REG_BINARY,
+                            enabled_blob.as_ptr(),
+                            enabled_blob.len() as u32,
+                        );
+                        let _ = RegDeleteValueW(happ, legacy2.as_ptr());
+                        RegCloseKey(happ);
+                    }
+                }
+                res
+            } else {
+                let st = RegDeleteValueW(hrun, val_name.as_ptr());
+                st == 0 || st == 2 // ERROR_FILE_NOT_FOUND
             };
-            let val = format!("\"{}\" --background", exe.display());
-            std::process::Command::new("reg.exe")
-                .args([
-                    "add",
-                    r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run",
-                    "/v",
-                    "LunaLand",
-                    "/t",
-                    "REG_SZ",
-                    "/d",
-                    &val,
-                    "/f",
-                ])
-                .creation_flags(0x0800_0000)
-                .status()
-                .is_ok_and(|s| s.success())
-        } else {
-            std::process::Command::new("reg.exe")
-                .args([
-                    "delete",
-                    r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run",
-                    "/v",
-                    "LunaLand",
-                    "/f",
-                ])
-                .creation_flags(0x0800_0000)
-                .status()
-                .is_ok_and(|s| s.success())
+            RegCloseKey(hrun);
+            ok
+        }
+    }
+
+    pub fn sync_autostart_entry(enabled: bool) {
+        if enabled {
+            let expected = expected_autostart_cmd();
+            let current = read_reg_string(RUN_SUBKEY, "LunaLand");
+            if current != expected || is_startup_approved_disabled("LunaLand") {
+                let _ = set_autostart_enabled(true);
+            }
+        } else if is_autostart_enabled() {
+            let _ = set_autostart_enabled(false);
         }
     }
 
@@ -1223,14 +1674,16 @@ mod imp {
 }
 
 #[cfg(windows)]
+#[allow(unused_imports)]
 pub use imp::{
     battery_status, capture_fullscreen_png, clipboard_get_text, clipboard_set_files,
-    clipboard_set_text, is_autostart_enabled, is_fullscreen_app_active, is_public_firewall_allowed,
-    is_top_edge_covered, local_time, lock_workstation, memory_metrics, pick_open_files,
-    pick_save_file, ping_host, rasterize_system_glyph, request_public_firewall_allow,
-    restart_system, sample_system_stats, send_snip_hotkey, send_vk, set_autostart_enabled,
+    clipboard_set_text, enumerate_monitors, is_autostart_enabled, is_fullscreen_app_active,
+    is_public_firewall_allowed, is_top_edge_covered, local_time, lock_workstation, memory_metrics,
+    monitor_dpi_scale, pick_open_files, pick_save_file, ping_host, query_privacy_usage,
+    rasterize_system_glyph, request_public_firewall_allow, resolve_target_monitor, restart_system,
+    sample_system_stats, send_ctrl_v, send_snip_hotkey, send_vk, set_autostart_enabled,
     shell_open, shutdown_system, sleep_system, start_file_drag_out, suppress_legacy_osd_window,
-    suppress_osd_hwnd, trim_working_set, wide,
+    suppress_osd_hwnd, sync_autostart_entry, trim_working_set, wide,
 };
 
 #[cfg(not(windows))]

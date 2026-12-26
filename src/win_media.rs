@@ -330,7 +330,7 @@ mod imp {
             let (tx, rx) = mpsc::sync_channel::<PollJob>(2);
             let _ = std::thread::Builder::new()
                 .name("media".into())
-                .stack_size(128 * 1024)
+                .stack_size(512 * 1024)
                 .spawn(move || {
                     unsafe {
                         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);

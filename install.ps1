@@ -57,6 +57,10 @@ foreach ($LnkPath in @(
 }
 
 Set-ItemProperty -Path 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run' -Name 'LunaLand' -Value "`"$ExePath`" --background"
+$ApprovedKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run'
+if (Test-Path $ApprovedKey) {
+    Remove-ItemProperty -Path $ApprovedKey -Name 'LunaLand' -ErrorAction SilentlyContinue
+}
 
 Write-Host "Installed Luna Land ($VersionLabel) to $InstallDir" -ForegroundColor Green
 Write-Host 'Launching Luna Land...' -ForegroundColor DarkGray

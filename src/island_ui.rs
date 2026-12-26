@@ -5,8 +5,9 @@ use tiny_skia::{
 
 use crate::state::{LyricLine, UiConfig, format_bytes};
 use crate::updater::{APP_VERSION, UpdateCheckResult};
+use crate::win_audio::AudioOutputDevice;
 use crate::win_media::{MediaSnapshot, clean_app_name};
-use crate::win_system::{MemoryMetrics, SystemStats};
+use crate::win_system::{MemoryMetrics, PrivacyUsage, SystemStats};
 
 static INTER_REG: &[u8] = include_bytes!("assets/Inter-Regular.ttf");
 static INTER_MED: &[u8] = include_bytes!("assets/Inter-Medium.ttf");
@@ -98,6 +99,12 @@ pub enum Action {
     RecordArea,
     OpenPicturesFolder,
     SetControlSub(u8),
+    SelectAudioOutput(String),
+    RefreshAudioOutputs,
+    ToggleVoiceType,
+    InstallVoiceAi,
+    CycleVoiceLang,
+    ClearVoiceHistory,
     ToggleMicMute,
     RunPingTest,
     CyclePingHost,
@@ -109,6 +116,7 @@ pub enum Action {
     OpenDownloadsFolder,
     CopyMcpConfig,
     ToggleShape,
+    CycleMonitorMode,
     ToggleLanguage,
     ToggleAutoLyrics,
     ToggleAutoPeek,
@@ -121,6 +129,8 @@ pub enum Action {
     CheckUpdate,
     InstallUpdate,
     OpenReleasePage,
+    OpenGithub,
+    OpenGithubIssues,
     OpenSupport,
     StartTour,
     TourNext,
@@ -176,6 +186,17 @@ pub enum HudKind {
     Volume { pct: u8, muted: bool },
     Brightness { pct: u8 },
     Charger { pct: u8, charging: bool },
+    AudioDevice { name: String, battery_pct: Option<u8>, is_bluetooth: bool },
+}
+
+#[derive(Clone, Debug, Default)]
+pub enum VoiceUiState {
+    #[default]
+    Idle,
+    Installing { pct: u8, stage: String },
+    Recording { elapsed_sec: f32, level: f32 },
+    Transcribing,
+    Error(String),
 }
 
 #[allow(dead_code)]
@@ -267,6 +288,14 @@ pub struct IslandViewModel {
     pub battery_pct: Option<u8>,
     pub battery_charging: bool,
     pub mic_muted: Option<bool>,
+    pub privacy: PrivacyUsage,
+    pub audio_outputs: Vec<AudioOutputDevice>,
+    pub monitor_count: usize,
+    pub voice_ai_ready: bool,
+    pub voice_state: VoiceUiState,
+    pub voice_last_text: Option<String>,
+    pub voice_history: Vec<String>,
+    pub voice_lang: &'static str,
 
     pub timer_seconds: i32,
     pub timer_running: bool,
@@ -352,6 +381,14 @@ impl IslandViewModel {
             battery_pct: None,
             battery_charging: false,
             mic_muted: None,
+            privacy: PrivacyUsage::default(),
+            audio_outputs: Vec::new(),
+            monitor_count: 1,
+            voice_ai_ready: false,
+            voice_state: VoiceUiState::Idle,
+            voice_last_text: None,
+            voice_history: Vec::new(),
+            voice_lang: "auto",
             timer_seconds: focus_sec,
             timer_running: false,
             timer_is_break: false,
@@ -393,14 +430,29 @@ impl IslandViewModel {
         }
     }
 
+    pub fn voice_is_active(&self) -> bool {
+        matches!(
+            self.voice_state,
+            VoiceUiState::Recording { .. }
+                | VoiceUiState::Transcribing
+                | VoiceUiState::Installing { .. }
+        )
+    }
+
+    pub fn has_privacy_active(&self) -> bool {
+        self.privacy.cam_in_use || (self.privacy.mic_in_use && self.mic_muted != Some(true))
+    }
+
     pub fn has_compact_activity(&self) -> bool {
         self.hud.is_some()
+            || self.voice_is_active()
             || self.agent_activity.is_some()
             || !self.downloads.is_empty()
             || (self.media.available && (self.media.playing || !self.media.title.is_empty()))
             || self.timer_running
             || self.pairing_key.is_some()
             || self.mic_muted == Some(true)
+            || self.has_privacy_active()
             || self.config.show_sys_pill
     }
 
@@ -416,9 +468,9 @@ impl IslandViewModel {
             Tab::Notifications => (492.0, 326.0, 36.0),
             Tab::Focus => (408.0, 198.0, 42.0),
             Tab::Capture => (442.0, 198.0, 42.0),
-            Tab::Controls => (476.0, 248.0, 38.0),
+            Tab::Controls => (496.0, 260.0, 38.0),
             Tab::Transfer => (498.0, 266.0, 36.0),
-            Tab::Settings => (532.0, 458.0, 36.0),
+            Tab::Settings => (536.0, 496.0, 36.0),
         }
     }
 
@@ -441,7 +493,11 @@ impl IslandViewModel {
     }
 
     pub fn is_mini_compact(&self) -> bool {
-        self.peek_retracted && !self.expanded && !self.has_overlay() && self.hud.is_none()
+        self.peek_retracted
+            && !self.expanded
+            && !self.has_overlay()
+            && self.hud.is_none()
+            && !self.voice_is_active()
     }
 
     pub fn target_y(&self) -> f32 {
@@ -453,8 +509,15 @@ impl IslandViewModel {
     }
 
     pub fn compact_base_size(&self) -> (f32, f32) {
-        if self.hud.is_some() {
-            (HUD_W, HUD_H)
+        if let Some(ref hud) = self.hud {
+            match hud {
+                HudKind::AudioDevice { .. } => (276.0, HUD_H),
+                _ => (HUD_W, HUD_H),
+            }
+        } else if matches!(self.voice_state, VoiceUiState::Recording { .. }) {
+            (268.0, 38.0)
+        } else if self.voice_is_active() {
+            (236.0, 36.0)
         } else if self.is_mini_compact() {
             if self.agent_activity.is_some() || !self.downloads.is_empty() {
                 (82.0, MINI_ACTIVE_H)
@@ -462,7 +525,10 @@ impl IslandViewModel {
                 (MINI_ACTIVE_W, MINI_ACTIVE_H)
             } else if self.timer_running {
                 (84.0, 13.0)
-            } else if self.pairing_key.is_some() || self.mic_muted == Some(true) {
+            } else if self.pairing_key.is_some()
+                || self.mic_muted == Some(true)
+                || self.has_privacy_active()
+            {
                 (72.0, MINI_ACTIVE_H)
             } else {
                 (MINI_IDLE_W, MINI_IDLE_H)
@@ -480,6 +546,7 @@ impl IslandViewModel {
             || self.timer_running
             || self.pairing_key.is_some()
             || self.mic_muted == Some(true)
+            || self.has_privacy_active()
         {
             (ACTIVE_W, ACTIVE_H)
         } else if self.config.show_sys_pill {
@@ -933,9 +1000,15 @@ impl IslandRenderer {
             None => (0, 0, fb_w as i32, fb_h as i32),
         };
         let stride = fb_w as usize * 4;
-        for y in clr_y0..clr_y1 {
-            let row = y as usize * stride;
-            dst_bgra[row + clr_x0 as usize * 4..row + clr_x1 as usize * 4].fill(0);
+        if clr_x0 < clr_x1 && clr_y0 < clr_y1 {
+            for y in clr_y0..clr_y1 {
+                let row = y as usize * stride;
+                let a = row + clr_x0 as usize * 4;
+                let b = (row + clr_x1 as usize * 4).min(dst_bgra.len());
+                if a < b {
+                    dst_bgra[a..b].fill(0);
+                }
+            }
         }
         self.prev_dirty_px = Some((cur_x0, cur_y0, cur_x1, cur_y1));
 
@@ -980,9 +1053,13 @@ impl IslandRenderer {
             };
 
             if span_l < span_r {
-                let slice = &mut dst_bgra[row + span_l as usize * 4..row + span_r as usize * 4];
-                for px in slice.chunks_exact_mut(4) {
-                    px.copy_from_slice(&body_px);
+                let a = row + span_l as usize * 4;
+                let b = (row + span_r as usize * 4).min(dst_bgra.len());
+                if a < b {
+                    let slice = &mut dst_bgra[a..b];
+                    for px in slice.chunks_exact_mut(4) {
+                        px.copy_from_slice(&body_px);
+                    }
                 }
             }
 
@@ -1015,7 +1092,8 @@ impl IslandRenderer {
                         let sh_a = if d_sh <= 0.0 {
                             max_sh_a
                         } else if d_sh < sigma3 {
-                            max_sh_a * gauss_lut[(d_sh * inv_sigma3_lut) as usize]
+                            let idx = ((d_sh * inv_sigma3_lut) as usize).min(256);
+                            max_sh_a * gauss_lut[idx]
                         } else {
                             0.0
                         };
@@ -1033,7 +1111,8 @@ impl IslandRenderer {
                     let sh_a = (if d_sh <= 0.0 {
                         max_sh_a
                     } else {
-                        max_sh_a * gauss_lut[(d_sh * inv_sigma3_lut) as usize]
+                        let idx = ((d_sh * inv_sigma3_lut) as usize).min(256);
+                        max_sh_a * gauss_lut[idx]
                     }) * top_fade;
                     if sh_a >= sh_min_a {
                         dst_bgra[di + 3] = sh_a as u8;
@@ -1356,6 +1435,82 @@ impl IslandRenderer {
                 let inner_w = ((bw - 4.0) * (*pct as f32 / 100.0)).clamp(2.0, bw - 4.0);
                 self.fill_rounded(pm, s, bx + 2.0, by + 2.0, inner_w, bh - 4.0, 1.8, accent);
             }
+            HudKind::AudioDevice {
+                name,
+                battery_pct,
+                is_bluetooth,
+            } => {
+                let ic_col = if *is_bluetooth { C_BLUE } else { C_PURE_WHITE };
+                self.fill_circle(
+                    pm,
+                    s,
+                    x + 20.0,
+                    cy,
+                    10.5,
+                    if *is_bluetooth { (10, 132, 255, 36) } else { C_SURFACE },
+                );
+                self.draw_icon(
+                    pm,
+                    s,
+                    if *is_bluetooth { "headphones" } else { "vol_high" },
+                    x + 20.0,
+                    cy,
+                    12.0,
+                    ic_col,
+                );
+                let right_w = if battery_pct.is_some() { 54.0 } else { 58.0 };
+                self.draw_text_tracked(
+                    pm,
+                    s,
+                    name,
+                    x + 37.0,
+                    cy,
+                    (w - 44.0 - right_w).max(60.0),
+                    12.2,
+                    FontWeight::Medium,
+                    -0.01,
+                    C_PURE_WHITE,
+                    Align::Left,
+                );
+                if let Some(pct) = battery_pct {
+                    let b_col = if *pct <= 20 { C_RED } else { (48, 209, 88, 255) };
+                    let txt = format!("{pct}%");
+                    self.draw_text_tracked(
+                        pm,
+                        s,
+                        &txt,
+                        x + w - 54.0,
+                        cy,
+                        42.0,
+                        11.6,
+                        FontWeight::Bold,
+                        0.0,
+                        b_col,
+                        Align::Right,
+                    );
+                } else {
+                    let tag = if *is_bluetooth {
+                        "BT"
+                    } else if en {
+                        "Audio"
+                    } else {
+                        "Suara"
+                    };
+                    self.draw_text_tracked(
+                        pm,
+                        s,
+                        tag,
+                        x + w - 58.0,
+                        cy,
+                        46.0,
+                        11.0,
+                        FontWeight::Medium,
+                        0.0,
+                        C_SECONDARY,
+                        Align::Right,
+                    );
+                }
+            }
         }
     }
 
@@ -1375,6 +1530,91 @@ impl IslandRenderer {
         }
         let cy = y + h * 0.5;
         let mini = h <= 16.0;
+        let en = vm.config.is_en();
+        match &vm.voice_state {
+            VoiceUiState::Recording { elapsed_sec, level } => {
+                let pulse = 0.72 + 0.28 * (vm.eq_phase * 1.4).sin().abs();
+                self.fill_circle(pm, s, x + 18.0, cy, 4.2, (255, 69, 58, (255.0 * pulse) as u8));
+                let secs = *elapsed_sec as u32;
+                let timer_s = format!("{}:{:02}", secs / 60, secs % 60);
+                self.draw_text_tracked(
+                    pm,
+                    s,
+                    &timer_s,
+                    x + 28.0,
+                    cy,
+                    38.0,
+                    11.8,
+                    FontWeight::Bold,
+                    0.0,
+                    C_PURE_WHITE,
+                    Align::Left,
+                );
+                let lvl = level.clamp(0.05, 1.0);
+                let bars = 9usize;
+                let pitch = 5.2;
+                let start_x = x + (w - (bars as f32 - 1.0) * pitch) * 0.5 + 4.0;
+                for i in 0..bars {
+                    let dist = ((i as f32) - (bars as f32 - 1.0) * 0.5).abs() / (bars as f32 * 0.5);
+                    let env = (1.0 - dist * 0.55).max(0.35);
+                    let wave = 0.35 + 0.65 * (vm.eq_phase * 2.2 + i as f32 * 0.95).sin().abs();
+                    let bh = (3.5 + 16.5 * lvl * env * wave).clamp(3.0, 20.0);
+                    self.fill_rounded(
+                        pm,
+                        s,
+                        start_x + i as f32 * pitch,
+                        cy - bh * 0.5,
+                        2.6,
+                        bh,
+                        1.3,
+                        (255, 118, 108, 245),
+                    );
+                }
+                let stop_lbl = if en { "Stop" } else { "Selesai" };
+                self.draw_text_tracked(
+                    pm,
+                    s,
+                    stop_lbl,
+                    x + w - 62.0,
+                    cy,
+                    50.0,
+                    11.2,
+                    FontWeight::Medium,
+                    0.0,
+                    C_SECONDARY,
+                    Align::Right,
+                );
+                return;
+            }
+            VoiceUiState::Transcribing => {
+                self.draw_icon(pm, s, "spark", x + 20.0, cy, 12.5, C_BLUE);
+                let txt = if en { "Local AI writing…" } else { "AI Lokal mengetik…" };
+                self.draw_text_tracked(
+                    pm,
+                    s,
+                    txt,
+                    x + 36.0,
+                    cy,
+                    w - 54.0,
+                    12.2,
+                    FontWeight::Medium,
+                    -0.01,
+                    C_PURE_WHITE,
+                    Align::Center,
+                );
+                return;
+            }
+            VoiceUiState::Installing { pct, .. } => {
+                self.stroke_circle(pm, s, x + 19.0, cy, 8.2, (255, 255, 255, 42), 2.1);
+                self.draw_arc(pm, s, x + 19.0, cy, 8.2, -90.0, 360.0 * (*pct as f32 / 100.0), C_BLUE, 2.1);
+                let txt = if en { "Installing Local AI" } else { "Memasang AI Lokal" };
+                self.draw_text_tracked(pm, s, txt, x + 36.0, cy, w - 84.0, 12.0, FontWeight::Medium, -0.01, C_PURE_WHITE, Align::Left);
+                let pct_s = format!("{pct}%");
+                self.draw_text_tracked(pm, s, &pct_s, x + w - 46.0, cy, 34.0, 11.4, FontWeight::Bold, 0.0, C_BLUE, Align::Right);
+                return;
+            }
+            VoiceUiState::Idle | VoiceUiState::Error(_) => {}
+        }
         if let Some(ref act) = vm.agent_activity {
             if mini {
                 self.fill_circle(pm, s, x + 11.5, cy, 2.6, C_BLUE);
@@ -1609,6 +1849,31 @@ impl IslandRenderer {
                     "Sesi Transfer Aktif"
                 };
                 self.draw_text_tracked(pm, s, txt, x + 34.0, cy, w - 52.0, 12.5, FontWeight::Medium, -0.012, C_PURE_WHITE, Align::Center);
+            }
+        } else if vm.has_privacy_active() {
+            let is_cam = vm.privacy.cam_in_use;
+            let dot_col = if is_cam { (48, 209, 88, 255) } else { C_ORANGE };
+            if mini {
+                self.fill_circle(pm, s, x + 11.5, cy, 2.6, dot_col);
+                let lbl = if is_cam { "Cam" } else { "Mic" };
+                self.draw_text_tracked(pm, s, lbl, x + 20.0, cy, w - 30.0, 9.0, FontWeight::Medium, 0.0, C_PURE_WHITE, Align::Right);
+            } else {
+                self.fill_circle(pm, s, x + 18.0, cy, 3.8, dot_col);
+                let app_name = if is_cam {
+                    vm.privacy.cam_app.as_deref()
+                } else {
+                    vm.privacy.mic_app.as_deref()
+                };
+                let label = match (is_cam, app_name, en) {
+                    (true, Some(a), true) => format!("Camera · {a}"),
+                    (true, Some(a), false) => format!("Kamera · {a}"),
+                    (true, None, true) => "Camera Active".into(),
+                    (true, None, false) => "Kamera Aktif".into(),
+                    (false, Some(a), _) => format!("Mic · {a}"),
+                    (false, None, true) => "Mic Active".into(),
+                    (false, None, false) => "Mic Aktif".into(),
+                };
+                self.draw_text_tracked(pm, s, &label, x + 30.0, cy, w - 46.0, 12.2, FontWeight::Medium, -0.012, C_PURE_WHITE, Align::Center);
             }
         } else if vm.mic_muted == Some(true) {
             if mini {
@@ -3292,25 +3557,29 @@ impl IslandRenderer {
             s,
             x,
             y + 4.0,
-            312.0,
+            344.0,
             26.0,
             &[
                 (if en { "System" } else { "Sistem" }, Some(Action::SetControlSub(0))),
-                (if en { "Tools" } else { "Pintasan" }, Some(Action::SetControlSub(1))),
-                ("Clip", Some(Action::SetControlSub(2))),
-                (if en { "Downloads" } else { "Unduhan" }, Some(Action::SetControlSub(3))),
+                ("Audio", Some(Action::SetControlSub(1))),
+                (if en { "Voice" } else { "Suara" }, Some(Action::SetControlSub(2))),
+                ("Clip", Some(Action::SetControlSub(3))),
+                (if en { "DL" } else { "Unduh" }, Some(Action::SetControlSub(4))),
             ],
             vm.control_sub as usize,
             hits,
         );
 
         let muted = vm.mic_muted.unwrap_or(false);
-        let mic_w = 104.0;
+        let mic_w = 100.0;
         let mic_x = x + w - mic_w;
         let mic_hov = hit_check(self.local_hover, mic_x, y + 4.0, mic_w, 26.0);
         self.fill_rounded(pm, s, mic_x, y + 4.0, mic_w, 26.0, 13.0, if mic_hov { C_SURFACE_HOVER } else { C_SURFACE });
+        let show_dot = muted || vm.privacy.mic_in_use;
         if muted {
             self.fill_circle(pm, s, mic_x + 14.0, y + 17.0, 3.2, C_RED);
+        } else if vm.privacy.mic_in_use {
+            self.fill_circle(pm, s, mic_x + 14.0, y + 17.0, 3.2, C_ORANGE);
         }
         let mic_lbl = match (muted, en) {
             (true, true) => "Mic Muted",
@@ -3318,9 +3587,9 @@ impl IslandRenderer {
             (true, false) => "Mic Mati",
             (false, false) => "Mic Aktif",
         };
-        let mic_tx = if muted { mic_x + 24.0 } else { mic_x + 8.0 };
-        let mic_tw = if muted { mic_w - 30.0 } else { mic_w - 16.0 };
-        self.draw_text_tracked(pm, s, mic_lbl, mic_tx, y + 17.0, mic_tw, 11.6, FontWeight::Medium, -0.01, C_PURE_WHITE, if muted { Align::Left } else { Align::Center });
+        let mic_tx = if show_dot { mic_x + 24.0 } else { mic_x + 8.0 };
+        let mic_tw = if show_dot { mic_w - 30.0 } else { mic_w - 16.0 };
+        self.draw_text_tracked(pm, s, mic_lbl, mic_tx, y + 17.0, mic_tw, 11.4, FontWeight::Medium, -0.01, C_PURE_WHITE, if show_dot { Align::Left } else { Align::Center });
         hits.push(HitTarget { x: mic_x, y: y + 4.0, w: mic_w, h: 26.0, action: Action::ToggleMicMute });
 
         let body_y = y + 40.0;
@@ -3455,50 +3724,237 @@ impl IslandRenderer {
                 hits.push(HitTarget { x: bx, y: by, w: bw, h: bh, action: Action::PowerAction(key) });
             }
         } else if vm.control_sub == 1 {
-            let shortcuts: [(&str, &str, &'static str); 12] = [
-                ("Wi-Fi", "Wi-Fi", "wifi"),
-                ("Bluetooth", "Bluetooth", "bluetooth"),
-                ("Display", "Tampilan", "display"),
-                ("Sound", "Audio", "sound"),
-                ("Camera", "Izin Kamera", "camera"),
-                ("Mic Privacy", "Izin Mic", "privacy"),
-                ("Notifications", "Notifikasi", "notifications"),
-                ("Explorer", "Berkas", "explorer"),
-                ("Calculator", "Kalkulator", "calculator"),
-                ("Notepad", "Notepad", "notepad"),
-                ("Date & Time", "Jam & Tanggal", "calendar"),
-                ("Downloads", "Unduhan", "downloads"),
-            ];
-            let gap = 7.0;
-            let cw = (w - gap * 3.0) / 4.0;
-            let ch = 40.0;
-            for (i, (en_l, id_l, act)) in shortcuts.into_iter().enumerate() {
-                let col = (i % 4) as f32;
-                let row = (i / 4) as f32;
-                let bx = x + col * (cw + gap);
-                let by = body_y + 4.0 + row * (ch + gap);
-                let hov = hit_check(self.local_hover, bx, by, cw, ch);
-                self.fill_rounded(pm, s, bx, by, cw, ch, 12.0, if hov { C_SURFACE_HOVER } else { C_SURFACE_SOFT });
-                self.draw_text_tracked(pm, s, if en { en_l } else { id_l }, bx + 6.0, by + ch * 0.5, cw - 12.0, 12.0, FontWeight::Medium, -0.01, C_WHITE, Align::Center);
-                hits.push(HitTarget { x: bx, y: by, w: cw, h: ch, action: Action::WinShortcut(act) });
+            let list_h = body_h - 34.0;
+            if vm.audio_outputs.is_empty() {
+                let empty = if en {
+                    "No active audio output devices detected."
+                } else {
+                    "Tidak ada perangkat output audio aktif."
+                };
+                self.draw_text_tracked(pm, s, empty, x + 2.0, body_y + 28.0, w - 4.0, 12.2, FontWeight::Regular, 0.0, C_MUTED, Align::Left);
+            } else {
+                let row_h = 34.0;
+                let max_rows = (list_h / row_h).floor().max(1.0) as usize;
+                for (i, dev) in vm.audio_outputs.iter().take(max_rows).enumerate() {
+                    let ry = body_y + (i as f32) * row_h;
+                    let hov = hit_check(self.local_hover, x, ry + 2.0, w, row_h - 4.0);
+                    if dev.is_default {
+                        self.fill_rounded(pm, s, x, ry + 2.0, w, row_h - 4.0, 10.0, (255, 255, 255, 22));
+                    } else if hov {
+                        self.fill_rounded(pm, s, x, ry + 2.0, w, row_h - 4.0, 10.0, C_SURFACE_SOFT);
+                    }
+                    let ic = if dev.is_bluetooth { "headphones" } else { "vol_high" };
+                    let ic_col = if dev.is_default {
+                        if dev.is_bluetooth { C_BLUE } else { C_PURE_WHITE }
+                    } else {
+                        C_SECONDARY
+                    };
+                    self.draw_icon(pm, s, ic, x + 16.0, ry + row_h * 0.5, 12.5, ic_col);
+                    let meta = match (dev.is_bluetooth, dev.battery_pct) {
+                        (true, Some(p)) => format!("BT · {p}%"),
+                        (true, None) => "Bluetooth".into(),
+                        (false, _) if dev.is_default => if en { "Active" } else { "Aktif" }.into(),
+                        _ => String::new(),
+                    };
+                    let meta_w = if meta.is_empty() { 26.0 } else { 86.0 };
+                    self.draw_text_tracked(
+                        pm,
+                        s,
+                        &dev.name,
+                        x + 32.0,
+                        ry + row_h * 0.5,
+                        w - 40.0 - meta_w,
+                        12.2,
+                        if dev.is_default { FontWeight::Bold } else { FontWeight::Medium },
+                        -0.01,
+                        if dev.is_default { C_PURE_WHITE } else { C_WHITE },
+                        Align::Left,
+                    );
+                    if !meta.is_empty() {
+                        let m_col = if dev.battery_pct.is_some() { (48, 209, 88, 255) } else { C_SECONDARY };
+                        self.draw_text_tracked(
+                            pm,
+                            s,
+                            &meta,
+                            x + w - meta_w - 24.0,
+                            ry + row_h * 0.5,
+                            meta_w,
+                            11.0,
+                            FontWeight::Medium,
+                            0.0,
+                            m_col,
+                            Align::Right,
+                        );
+                    }
+                    if dev.is_default {
+                        self.draw_icon(pm, s, "check", x + w - 14.0, ry + row_h * 0.5, 10.5, C_PURE_WHITE);
+                    }
+                    hits.push(HitTarget {
+                        x,
+                        y: ry + 2.0,
+                        w,
+                        h: row_h - 4.0,
+                        action: Action::SelectAudioOutput(dev.id.clone()),
+                    });
+                }
             }
+            let by = body_y + body_h - 26.0;
+            self.draw_pill_btn(pm, s, vm, x, by, 76.0, 26.0, if en { "Refresh" } else { "Segarkan" }, false, false, Action::RefreshAudioOutputs, hits);
+            self.draw_pill_btn(pm, s, vm, x + 84.0, by, 86.0, 26.0, "Bluetooth", false, false, Action::WinShortcut("bluetooth"), hits);
+            self.draw_pill_btn(pm, s, vm, x + w - 108.0, by, 108.0, 26.0, if en { "Sound Settings" } else { "Setelan Audio" }, false, false, Action::WinShortcut("sound"), hits);
         } else if vm.control_sub == 2 {
+            let is_rec = matches!(vm.voice_state, VoiceUiState::Recording { .. });
+            let is_busy = matches!(vm.voice_state, VoiceUiState::Transcribing | VoiceUiState::Installing { .. });
+            let top_y = body_y + 2.0;
+
+            if !vm.voice_ai_ready {
+                let (btn_lbl, hint) = match &vm.voice_state {
+                    VoiceUiState::Installing { pct, stage } => (
+                        format!("{} {pct}%", if en { "Installing" } else { "Memasang" }),
+                        match stage.as_str() {
+                            "engine" => if en { "Downloading local Whisper runtime (~9 MB)…" } else { "Mengunduh mesin Whisper lokal (~9 MB)…" },
+                            "extract" => if en { "Unpacking runtime…" } else { "Mengekstrak mesin lokal…" },
+                            _ => if en { "Downloading multilingual model (~77 MB)…" } else { "Mengunduh model multi-bahasa (~77 MB)…" },
+                        }
+                        .to_string(),
+                    ),
+                    VoiceUiState::Error(e) => (
+                        if en { "Retry Local AI Setup" } else { "Coba Pasang Ulang" }.into(),
+                        e.clone(),
+                    ),
+                    _ => (
+                        if en { "Install Local AI (~86 MB)" } else { "Pasang AI Lokal (~86 MB)" }.into(),
+                        if en {
+                            "100% offline speech-to-text (ID & EN). Runs out-of-process so idle RAM stays < 5 MB."
+                        } else {
+                            "Ketik suara 100% lokal (ID & EN) tanpa cloud. RAM siaga tetap < 5 MB."
+                        }
+                        .into(),
+                    ),
+                };
+                self.fill_rounded(pm, s, x, top_y, w, 124.0, 14.0, C_SURFACE_SOFT);
+                self.draw_icon(pm, s, "mic", x + 28.0, top_y + 30.0, 16.0, C_BLUE);
+                self.draw_text_tracked(
+                    pm,
+                    s,
+                    if en { "Local Voice Type (Alt+Shift+Space)" } else { "Ketik Suara Lokal (Alt+Shift+Space)" },
+                    x + 48.0,
+                    top_y + 24.0,
+                    w - 64.0,
+                    13.0,
+                    FontWeight::Bold,
+                    -0.01,
+                    C_PURE_WHITE,
+                    Align::Left,
+                );
+                self.draw_text_tracked(
+                    pm,
+                    s,
+                    &hint,
+                    x + 48.0,
+                    top_y + 44.0,
+                    w - 64.0,
+                    11.0,
+                    FontWeight::Regular,
+                    0.0,
+                    C_SECONDARY,
+                    Align::Left,
+                );
+                if let VoiceUiState::Installing { pct, .. } = &vm.voice_state {
+                    self.fill_rounded(pm, s, x + 16.0, top_y + 72.0, w - 32.0, 6.0, 3.0, (255, 255, 255, 36));
+                    let fw = ((w - 32.0) * (*pct as f32 / 100.0)).clamp(6.0, w - 32.0);
+                    self.fill_rounded(pm, s, x + 16.0, top_y + 72.0, fw, 6.0, 3.0, C_BLUE);
+                }
+                self.draw_pill_btn(
+                    pm,
+                    s,
+                    vm,
+                    x + 16.0,
+                    top_y + 84.0,
+                    216.0,
+                    28.0,
+                    &btn_lbl,
+                    !is_busy,
+                    is_busy,
+                    Action::InstallVoiceAi,
+                    hits,
+                );
+                self.draw_text_tracked(
+                    pm,
+                    s,
+                    if en { "Powered by Whisper.cpp" } else { "Ditenagai Whisper.cpp" },
+                    x + 240.0,
+                    top_y + 98.0,
+                    w - 256.0,
+                    10.8,
+                    FontWeight::Regular,
+                    0.0,
+                    C_MUTED,
+                    Align::Right,
+                );
+            } else {
+                let rec_lbl = if is_rec {
+                    if en { "Stop & Paste" } else { "Selesai & Tempel" }
+                } else if matches!(vm.voice_state, VoiceUiState::Transcribing) {
+                    if en { "Transcribing…" } else { "Memproses…" }
+                } else if en {
+                    "Start Voice Type"
+                } else {
+                    "Mulai Ketik Suara"
+                };
+                self.draw_pill_btn(pm, s, vm, x, top_y, 176.0, 30.0, rec_lbl, !is_busy, is_rec, Action::ToggleVoiceType, hits);
+                let lang_lbl = match vm.voice_lang {
+                    "id" => "Lang: ID",
+                    "en" => "Lang: EN",
+                    _ => "Lang: Auto",
+                };
+                self.draw_pill_btn(pm, s, vm, x + 184.0, top_y, 92.0, 30.0, lang_lbl, false, false, Action::CycleVoiceLang, hits);
+                if !vm.voice_history.is_empty() {
+                    self.draw_pill_btn(pm, s, vm, x + w - 72.0, top_y, 72.0, 30.0, if en { "Clear" } else { "Hapus" }, false, false, Action::ClearVoiceHistory, hits);
+                } else {
+                    self.draw_text_tracked(pm, s, "Alt+Shift+Space", x + 284.0, top_y + 15.0, w - 288.0, 10.8, FontWeight::Medium, 0.0, C_MUTED, Align::Right);
+                }
+
+                if let VoiceUiState::Error(ref err) = vm.voice_state {
+                    self.draw_text_tracked(pm, s, err, x + 2.0, top_y + 46.0, w - 4.0, 11.4, FontWeight::Regular, 0.0, C_ORANGE, Align::Left);
+                } else if vm.voice_history.is_empty() {
+                    let tip = if en {
+                        "Press Alt+Shift+Space anywhere, speak naturally, press again to auto-paste."
+                    } else {
+                        "Tekan Alt+Shift+Space di aplikasi mana saja, bicara santai, tekan lagi untuk tempel."
+                    };
+                    self.draw_text_tracked(pm, s, tip, x + 2.0, top_y + 56.0, w - 4.0, 11.8, FontWeight::Regular, 0.0, C_MUTED, Align::Left);
+                } else {
+                    let row_h = 30.0;
+                    let max_rows = ((body_h - 42.0) / row_h).floor().max(1.0) as usize;
+                    for (i, item) in vm.voice_history.iter().take(max_rows).enumerate() {
+                        let ry = top_y + 40.0 + (i as f32) * row_h;
+                        if i > 0 {
+                            self.fill_rect(pm, s, x + 2.0, ry, w - 4.0, 1.0, C_HAIRLINE);
+                        }
+                        self.draw_text_tracked(pm, s, item, x + 2.0, ry + 15.0, w - 34.0, 11.8, FontWeight::Regular, 0.0, C_WHITE, Align::Left);
+                        self.draw_ghost_icon_btn(pm, s, x + w - 26.0, ry + 2.0, 26.0, "copy", 11.2, false, Some(C_SECONDARY), Action::CopyText(item.clone()), hits);
+                    }
+                }
+            }
+        } else if vm.control_sub == 3 {
             self.draw_pill_btn(pm, s, vm, x, body_y, 108.0, 28.0, if en { "Capture Text" } else { "Ambil Teks" }, true, false, Action::ClipCapture, hits);
             self.draw_pill_btn(pm, s, vm, x + 116.0, body_y, 100.0, 28.0, if en { "Copy OTP" } else { "Salin OTP" }, false, false, Action::ClipOtp, hits);
-            self.draw_pill_btn(pm, s, vm, x + 224.0, body_y, 78.0, 28.0, if en { "Clear" } else { "Hapus" }, false, false, Action::ClipClear, hits);
+            self.draw_pill_btn(pm, s, vm, x + 224.0, body_y, 74.0, 28.0, if en { "Clear" } else { "Hapus" }, false, false, Action::ClipClear, hits);
 
+            let list_h = body_h - 68.0;
             if vm.clips.is_empty() {
                 let empty = if en {
                     "Click Capture Text to save clipboard snippets for this session."
                 } else {
                     "Klik Ambil Teks untuk menyimpan riwayat clipboard sesi ini."
                 };
-                self.draw_text_tracked(pm, s, empty, x + 2.0, body_y + 58.0, w - 4.0, 12.0, FontWeight::Regular, 0.0, C_MUTED, Align::Left);
+                self.draw_text_tracked(pm, s, empty, x + 2.0, body_y + 56.0, w - 4.0, 12.0, FontWeight::Regular, 0.0, C_MUTED, Align::Left);
             } else {
-                let row_h = 31.0;
-                let max_rows = ((body_h - 38.0) / row_h).floor() as usize;
+                let row_h = 30.0;
+                let max_rows = (list_h / row_h).floor().max(1.0) as usize;
                 for (i, clip) in vm.clips.iter().take(max_rows).enumerate() {
-                    let ry = body_y + 40.0 + (i as f32) * row_h;
+                    let ry = body_y + 38.0 + (i as f32) * row_h;
                     if i > 0 {
                         self.fill_rect(pm, s, x + 2.0, ry, w - 4.0, 1.0, C_HAIRLINE);
                     }
@@ -3506,6 +3962,20 @@ impl IslandRenderer {
                     self.draw_text_tracked(pm, s, &flat, x + 2.0, ry + 15.0, w - 36.0, 12.0, FontWeight::Regular, 0.0, C_WHITE, Align::Left);
                     self.draw_ghost_icon_btn(pm, s, x + w - 26.0, ry + 2.0, 26.0, "copy", 11.5, false, Some(C_SECONDARY), Action::CopyText(clip.clone()), hits);
                 }
+            }
+            let sy = body_y + body_h - 26.0;
+            let quick: [(&str, &'static str); 5] = [
+                ("Wi-Fi", "wifi"),
+                ("Bluetooth", "bluetooth"),
+                (if en { "Display" } else { "Layar" }, "display"),
+                ("Explorer", "explorer"),
+                ("Calc", "calculator"),
+            ];
+            let gap = 6.0;
+            let qw = (w - gap * 4.0) / 5.0;
+            for (i, (lbl, act)) in quick.into_iter().enumerate() {
+                let bx = x + (i as f32) * (qw + gap);
+                self.draw_pill_btn(pm, s, vm, bx, sy, qw, 24.0, lbl, false, false, Action::WinShortcut(act), hits);
             }
         } else {
             let list_h = body_h - 34.0;
@@ -3677,10 +4147,25 @@ impl IslandRenderer {
         let r7_hud_cy = ry + 19.0;
         self.draw_text_tracked(
             pm, s,
-            if en { "Island HUD (Vol · Charge · Bright)" } else { "HUD Island (Suara · Cas · Layar)" },
+            if en { "Island HUD (Vol · Audio · Charge)" } else { "HUD Island (Suara · Audio · Cas)" },
             x + 4.0, r7_hud_cy, 350.0, lbl_sz, FontWeight::Medium, -0.01, C_WHITE, Align::Left,
         );
         self.draw_apple_switch_lg(pm, s, sw_x, r7_hud_cy - 12.0, vm.config.hud_osd, Action::ToggleHudOsd, hits);
+        ry += 38.0;
+        self.fill_rect(pm, s, x + 4.0, ry - 1.0, w - 8.0, 1.0, C_HAIRLINE);
+
+        let r8_mon_cy = ry + 19.0;
+        self.draw_text_tracked(
+            pm, s,
+            if en { "Display Monitor" } else { "Layar Tampilan" },
+            x + 4.0, r8_mon_cy, 250.0, lbl_sz, FontWeight::Medium, -0.01, C_WHITE, Align::Left,
+        );
+        let mon_lbl = match vm.config.monitor_mode.as_str() {
+            "cursor" => if en { "Follow Cursor".into() } else { "Ikuti Kursor".into() },
+            "primary" => if en { "Primary".into() } else { "Utama".into() },
+            n => format!("Monitor {n}"),
+        };
+        self.draw_pill_btn(pm, s, vm, x + w - 134.0, ry + 5.0, 134.0, 28.0, &mon_lbl, false, false, Action::CycleMonitorMode, hits);
         ry += 38.0;
         self.fill_rect(pm, s, x + 4.0, ry - 1.0, w - 8.0, 1.0, C_HAIRLINE);
 
@@ -3722,9 +4207,10 @@ impl IslandRenderer {
         let fy = y + h - 26.0;
         let f_cy = fy + 12.0;
         let mut lx = x + 4.0;
-        let links: [(&str, Action); 5] = [
-            (if en { "Open App" } else { "Buka App" }, Action::OpenWebApp),
+        let links: [(&str, Action); 6] = [
+            (if en { "App" } else { "App" }, Action::OpenWebApp),
             (if en { "Tour" } else { "Panduan" }, Action::StartTour),
+            ("GitHub", Action::OpenGithub),
             (if en { "Import" } else { "Impor" }, Action::ImportJson),
             (if en { "Export" } else { "Ekspor" }, Action::ExportJson),
             (if en { "Support" } else { "Trakteer" }, Action::OpenSupport),
@@ -4296,6 +4782,20 @@ impl IslandRenderer {
                 self.draw_line(pm, s, cx - r * 0.82, cy, cx + r * 0.82, cy, col, sw);
                 self.draw_line(pm, s, cx - r * 0.45, cy - r * 0.45, cx + r * 0.45, cy + r * 0.45, col, sw * 0.75);
                 self.draw_line(pm, s, cx + r * 0.45, cy - r * 0.45, cx - r * 0.45, cy + r * 0.45, col, sw * 0.75);
+            }
+            "headphones" => {
+                self.draw_arc(pm, s, cx, cy + r * 0.08, r * 0.68, 180.0, 180.0, col, sw * 1.05);
+                self.fill_rounded(pm, s, cx - r * 0.84, cy + r * 0.04, r * 0.34, r * 0.68, r * 0.16, col);
+                self.fill_rounded(pm, s, cx + r * 0.50, cy + r * 0.04, r * 0.34, r * 0.68, r * 0.16, col);
+            }
+            "mic" => {
+                self.stroke_rounded(pm, s, cx - r * 0.30, cy - r * 0.76, r * 0.60, r * 0.94, r * 0.30, col, sw);
+                self.draw_arc(pm, s, cx, cy - r * 0.05, r * 0.56, 0.0, 180.0, col, sw);
+                self.draw_line(pm, s, cx, cy + r * 0.52, cx, cy + r * 0.82, col, sw);
+                self.draw_line(pm, s, cx - r * 0.32, cy + r * 0.82, cx + r * 0.32, cy + r * 0.82, col, sw);
+            }
+            "stop" => {
+                self.fill_rounded(pm, s, cx - r * 0.48, cy - r * 0.48, r * 0.96, r * 0.96, r * 0.18, col);
             }
             "bell" => {
                 let mut pb = PathBuilder::new();

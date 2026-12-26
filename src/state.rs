@@ -68,8 +68,14 @@ pub struct UiConfig {
     pub saved_direct_ssid: String,
     #[serde(alias = "SavedDirectPass", default)]
     pub saved_direct_pass: String,
+    #[serde(alias = "MonitorMode", default = "default_monitor_mode")]
+    pub monitor_mode: String,
     #[serde(alias = "Todos")]
     pub todos: Vec<TodoItem>,
+}
+
+fn default_monitor_mode() -> String {
+    "primary".into()
 }
 
 impl Default for UiConfig {
@@ -98,6 +104,7 @@ impl Default for UiConfig {
             saved_pairing_key: String::new(),
             saved_direct_ssid: String::new(),
             saved_direct_pass: String::new(),
+            monitor_mode: default_monitor_mode(),
             todos: Vec::new(),
         }
     }
@@ -143,6 +150,11 @@ impl UiConfig {
         if repo_trim.is_empty() || repo_trim.eq_ignore_ascii_case("fibzzyy/lunare-dynamic-island") {
             self.update_repo = DEFAULT_UPDATE_REPO.into();
         }
+        let mm = self.monitor_mode.trim().to_ascii_lowercase();
+        let valid_mon = mm == "primary"
+            || mm == "cursor"
+            || mm.parse::<usize>().is_ok_and(|n| (1..=16).contains(&n));
+        self.monitor_mode = if valid_mon { mm } else { default_monitor_mode() };
         for todo in &mut self.todos {
             if let Some(d) = &todo.day {
                 if d.len() > 10 && d.contains('T') {

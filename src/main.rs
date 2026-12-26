@@ -11,6 +11,7 @@ mod updater;
 mod win_audio;
 mod win_media;
 mod win_system;
+mod win_voice;
 mod win_wifidirect;
 
 use std::{
@@ -157,6 +158,39 @@ fn load_app(directory: PathBuf) -> Result<Shared, Box<dyn Error>> {
     }))
 }
 
+fn install_panic_hook(data_dir: PathBuf) {
+    let prev = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let _ = std::fs::create_dir_all(&data_dir);
+        let log_path = data_dir.join("crash.log");
+        let loc = info
+            .location()
+            .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()))
+            .unwrap_or_else(|| "unknown".into());
+        let msg = if let Some(s) = info.payload().downcast_ref::<&str>() {
+            (*s).to_string()
+        } else if let Some(s) = info.payload().downcast_ref::<String>() {
+            s.clone()
+        } else {
+            "non-string panic payload".into()
+        };
+        let now = win_system::local_time();
+        let entry = format!(
+            "[{:04}-{:02}-{:02} {:02}:{:02}:{:02}] v{APP_VERSION} panic at {loc}: {msg}\n",
+            now.year, now.month, now.day, now.hour, now.minute, now.second
+        );
+        if let Ok(mut f) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&log_path)
+        {
+            use std::io::Write;
+            let _ = f.write_all(entry.as_bytes());
+        }
+        prev(info);
+    }));
+}
+
 fn main() -> Result<(), Box<dyn Error>> {
     cleanup_old_binary();
     let args = Args::parse();
@@ -167,6 +201,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     }
 
     let data_dir = resolve_data_dir(args.data_dir.clone());
+    install_panic_hook(data_dir.clone());
 
     if args.mcp {
         agent_bridge::run_mcp_server(data_dir)?;
