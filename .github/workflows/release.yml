@@ -34,6 +34,8 @@ jobs:
           $nsis = "C:\Program Files (x86)\NSIS\makensis.exe"
           if (-not (Test-Path $nsis)) { choco install nsis -y --no-progress }
           & $nsis /V2 .\installer\luna-land.nsi
+          $setup = Get-Item .\target\release\Luna-Land-*-x64-Setup.exe | Sort-Object LastWriteTime -Descending | Select-Object -First 1
+          if ($setup) { Copy-Item $setup.FullName ".\target\release\Luna-Land-x64-Setup.exe" -Force }
 
       - name: Run end-to-end smoke test
         run: python .\tests\smoke_test.py
@@ -45,4 +47,5 @@ jobs:
           generate_release_notes: true
           files: |
             target/release/Luna-Land-*-x64-Setup.exe
+            target/release/Luna-Land-x64-Setup.exe
             target/release/Luna-Land-x64.exe
