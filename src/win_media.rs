@@ -225,6 +225,12 @@ mod imp {
                     }
                 }
             }
+            if !position.is_finite() {
+                position = 0.0;
+            }
+            if !duration.is_finite() {
+                duration = 0.0;
+            }
             if duration > 0.0 {
                 position = position.clamp(0.0, duration);
             }

@@ -110,27 +110,38 @@ pub fn clean_transcript(raw: &str) -> String {
         let mut s = line.trim().to_string();
         // Strip bracketed non-speech Whisper markers like [BLANK_AUDIO], (music), [inaudible]
         loop {
-            if let (Some(a), Some(b)) = (s.find('['), s.find(']')) {
-                if b > a {
+            if let Some(a) = s.find('[') {
+                if let Some(rel) = s[a + 1..].find(']') {
+                    let b = a + 1 + rel;
                     s.replace_range(a..=b, " ");
                     continue;
                 }
             }
-            if let (Some(a), Some(b)) = (s.find('('), s.find(')')) {
-                if b > a {
-                    let inner = s[a + 1..b].to_ascii_lowercase();
-                    if inner.contains("music")
-                        || inner.contains("musik")
-                        || inner.contains("blank")
-                        || inner.contains("applause")
-                        || inner.contains("silence")
-                        || inner.contains("noise")
-                        || inner.contains("laughter")
-                    {
-                        s.replace_range(a..=b, " ");
-                        continue;
-                    }
+            let mut stripped_paren = false;
+            let mut search_from = 0usize;
+            while let Some(rel_a) = s[search_from..].find('(') {
+                let a = search_from + rel_a;
+                let Some(rel_b) = s[a + 1..].find(')') else {
+                    break;
+                };
+                let b = a + 1 + rel_b;
+                let inner = s[a + 1..b].to_ascii_lowercase();
+                if inner.contains("music")
+                    || inner.contains("musik")
+                    || inner.contains("blank")
+                    || inner.contains("applause")
+                    || inner.contains("silence")
+                    || inner.contains("noise")
+                    || inner.contains("laughter")
+                {
+                    s.replace_range(a..=b, " ");
+                    stripped_paren = true;
+                    break;
                 }
+                search_from = b + 1;
+            }
+            if stripped_paren {
+                continue;
             }
             break;
         }
@@ -215,6 +226,24 @@ pub fn transcribe_wav_local(data_dir: &Path, wav_path: &Path, lang_hint: &str) -
         let _ = (cli, model, lang, wav_path);
         Err("Voice Type is Windows-only".into())
     }
+}
+
+pub fn has_speech_energy(samples: &[i16]) -> bool {
+    if samples.is_empty() {
+        return false;
+    }
+    let mut peak: i32 = 0;
+    let mut sum_sq = 0.0f64;
+    for &s in samples {
+        let a = (s as i32).abs();
+        if a > peak {
+            peak = a;
+        }
+        let nf = s as f64 / 32768.0;
+        sum_sq += nf * nf;
+    }
+    let rms = (sum_sq / samples.len() as f64).sqrt();
+    peak >= 360 || rms >= 0.0035
 }
 
 pub fn write_pcm16_mono_wav(path: &Path, sample_rate: u32, samples: &[i16]) -> Result<(), String> {
@@ -523,6 +552,19 @@ mod tests {
             "Halo semuanya ini tes suara lokal"
         );
         assert_eq!(clean_transcript("hello world\nfrom luna land"), "Hello world from luna land");
+        assert_eq!(clean_transcript("tes ) dulu (music) jalan"), "Tes ) dulu jalan");
+    }
+
+    #[test]
+    fn speech_energy_rejects_silence_and_accepts_voice() {
+        assert!(!has_speech_energy(&[]));
+        assert!(!has_speech_energy(&vec![0i16; 16_000]));
+        assert!(!has_speech_energy(&vec![25i16; 16_000]));
+        let mut speech = vec![0i16; 16_000];
+        for (i, s) in speech.iter_mut().enumerate().take(4000) {
+            *s = (((i as f32 * 0.15).sin()) * 2400.0) as i16;
+        }
+        assert!(has_speech_energy(&speech));
     }
 
     #[test]

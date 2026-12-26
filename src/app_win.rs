@@ -974,7 +974,7 @@ impl AppRenderer {
                 for (id, incoming, text) in &vm.notes[start..] {
                     let max_bw = rw_in - 86.0;
                     let text_w = self.measure_text(text, 12.4, false, s).min(max_bw - 28.0);
-                    let bw = (text_w + 30.0).clamp(58.0, max_bw);
+                    let bw = (text_w + 30.0).clamp(58.0, max_bw.max(58.0));
                     let bh_msg = 34.0;
 
                     if *incoming {
@@ -1953,6 +1953,7 @@ mod host {
         fn sync_state(&mut self) {
             self.vm.memory = memory_metrics();
             self.vm.config = self.app.config.lock().unwrap().clone();
+            self.vm.autostart = crate::win_system::is_autostart_enabled();
             self.vm.autostart = self.vm.config.auto_start;
             self.vm.phone_port = self.app.phone_port.load(Ordering::SeqCst);
 
@@ -2687,9 +2688,11 @@ pub fn render_app_previews(out_dir: &std::path::Path) -> std::io::Result<()> {
         scroll_y: 0.0,
         guide_step: None,
     };
-    if let Ok(code) = QrCode::new(vm.direct_ap.as_ref().unwrap().wifi_qr_payload().as_bytes()) {
-        vm.qr_side = code.width();
-        vm.qr_cells = code.to_colors().iter().map(|&c| c == qrcode::Color::Dark).collect();
+    if let Some(ref ap) = vm.direct_ap {
+        if let Ok(code) = QrCode::new(ap.wifi_qr_payload().as_bytes()) {
+            vm.qr_side = code.width();
+            vm.qr_cells = code.to_colors().iter().map(|&c| c == qrcode::Color::Dark).collect();
+        }
     }
 
     let pm1 = renderer.render(&vm, APP_W, APP_H, 1.5, &mut hits);

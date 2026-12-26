@@ -919,7 +919,7 @@ impl IslandRenderer {
         hits.clear();
         let (log_w, log_h) = Self::canvas_size(vm, mode);
         let (_, cy, cw, ch) = Self::capsule_rect(vm, mode);
-        let radius = vm.cur_r.clamp(4.0, ch * 0.5);
+        let radius = vm.cur_r.clamp(4.0, (ch * 0.5).max(4.0));
         let s = dpi_scale;
         let cx = (fb_w as f32 / s - cw) * 0.5;
 
@@ -934,7 +934,12 @@ impl IslandRenderer {
         let show_toast = !vm.expanded && vm.has_overlay();
         let (ov_w, ov_h, _) = vm.overlay_size();
 
-        let (cache_cw_log, cache_ch_log) = if !vm.expanded && !show_toast && morph == 0.0 {
+        let (cache_cw_log, cache_ch_log) = if !vm.expanded
+            && !show_toast
+            && morph == 0.0
+            && vm.hud.is_none()
+            && !vm.voice_is_active()
+        {
             (cw.max(48.0), ch.max(9.0))
         } else {
             (cmp_w, cmp_h)
@@ -1375,7 +1380,7 @@ impl IslandRenderer {
                 self.draw_icon(pm, s, icon, x + 21.0, cy, 13.5, ic_col);
 
                 let bar_x = x + 38.0;
-                let bar_w = w - 84.0;
+                let bar_w = (w - 84.0).max(4.0);
                 let bar_h = 5.5;
                 self.fill_rounded(pm, s, bar_x, cy - bar_h * 0.5, bar_w, bar_h, bar_h * 0.5, (255, 255, 255, 48));
                 let fill_w = if *muted { 0.0 } else { (bar_w * (*pct as f32 / 100.0)).clamp(0.0, bar_w) };
@@ -1392,7 +1397,7 @@ impl IslandRenderer {
             HudKind::Brightness { pct } => {
                 self.draw_icon(pm, s, "sun", x + 21.0, cy, 14.0, C_PURE_WHITE);
                 let bar_x = x + 38.0;
-                let bar_w = w - 84.0;
+                let bar_w = (w - 84.0).max(4.0);
                 let bar_h = 5.5;
                 self.fill_rounded(pm, s, bar_x, cy - bar_h * 0.5, bar_w, bar_h, bar_h * 0.5, (255, 255, 255, 48));
                 let fill_w = (bar_w * (*pct as f32 / 100.0)).clamp(0.0, bar_w);
@@ -1422,7 +1427,7 @@ impl IslandRenderer {
                 } else {
                     "Mode Baterai"
                 };
-                self.draw_text_tracked(pm, s, status, x + 34.0, cy, w - 114.0, 12.2, FontWeight::Medium, -0.01, C_PURE_WHITE, Align::Left);
+                self.draw_text_tracked(pm, s, status, x + 34.0, cy, (w - 114.0).max(24.0), 12.2, FontWeight::Medium, -0.01, C_PURE_WHITE, Align::Left);
 
                 let pct_txt = format!("{pct}%");
                 self.draw_text_tracked(pm, s, &pct_txt, x + w - 78.0, cy, 38.0, 12.0, FontWeight::Bold, 0.0, accent, Align::Right);
@@ -1432,7 +1437,8 @@ impl IslandRenderer {
                 let bh = 12.0;
                 self.stroke_rounded(pm, s, bx, by, bw, bh, 3.2, (255, 255, 255, 128), 1.1);
                 self.fill_rounded(pm, s, bx + bw + 1.2, cy - 2.2, 2.0, 4.4, 1.0, (255, 255, 255, 128));
-                let inner_w = ((bw - 4.0) * (*pct as f32 / 100.0)).clamp(2.0, bw - 4.0);
+                let inner_max = (bw - 4.0).max(2.0);
+                let inner_w = (inner_max * (*pct as f32 / 100.0)).clamp(2.0, inner_max);
                 self.fill_rounded(pm, s, bx + 2.0, by + 2.0, inner_w, bh - 4.0, 1.8, accent);
             }
             HudKind::AudioDevice {
@@ -2481,7 +2487,8 @@ impl IslandRenderer {
         }
 
         if let Some(msg) = &vm.notice {
-            let bw = (msg.len() as f32 * 6.2 + 24.0).clamp(160.0, w - 36.0);
+            let max_bw = (w - 36.0).max(160.0);
+            let bw = (msg.len() as f32 * 6.2 + 24.0).clamp(160.0, max_bw);
             let bx = x + (w - bw) * 0.5;
             let by = y + h - 38.0;
             self.fill_rounded(pm, s, bx, by, bw, 26.0, 13.0, (28, 28, 32, 248));
@@ -3607,8 +3614,9 @@ impl IslandRenderer {
             self.draw_text_tracked(pm, s, "CPU", x + 2.0, body_y + 10.0, 60.0, 11.8, FontWeight::Medium, 0.0, C_SECONDARY, Align::Left);
             let cpu_s = format!("{}%", vm.sys.cpu_pct);
             self.draw_text_tracked(pm, s, &cpu_s, x + half_w - 64.0, body_y + 10.0, 62.0, 13.0, FontWeight::Bold, 0.0, C_PURE_WHITE, Align::Right);
-            self.fill_rounded(pm, s, x + 2.0, body_y + 24.0, half_w - 4.0, 5.5, 2.75, (255, 255, 255, 36));
-            let cpu_fill = ((half_w - 4.0) * (vm.sys.cpu_pct as f32 / 100.0)).clamp(4.0, half_w - 4.0);
+            let track_w = (half_w - 4.0).max(4.0);
+            self.fill_rounded(pm, s, x + 2.0, body_y + 24.0, track_w, 5.5, 2.75, (255, 255, 255, 36));
+            let cpu_fill = (track_w * (vm.sys.cpu_pct as f32 / 100.0)).clamp(4.0, track_w);
             self.fill_rounded(pm, s, x + 2.0, body_y + 24.0, cpu_fill, 5.5, 2.75, cpu_col);
 
             let rx = x + half_w + 18.0;
@@ -3626,8 +3634,8 @@ impl IslandRenderer {
                 format!("{}%", vm.sys.ram_pct)
             };
             self.draw_text_tracked(pm, s, &ram_s, rx + 46.0, body_y + 10.0, half_w - 48.0, 11.8, FontWeight::Bold, 0.0, C_PURE_WHITE, Align::Right);
-            self.fill_rounded(pm, s, rx + 2.0, body_y + 24.0, half_w - 4.0, 5.5, 2.75, (255, 255, 255, 36));
-            let ram_fill = ((half_w - 4.0) * (vm.sys.ram_pct as f32 / 100.0)).clamp(4.0, half_w - 4.0);
+            self.fill_rounded(pm, s, rx + 2.0, body_y + 24.0, track_w, 5.5, 2.75, (255, 255, 255, 36));
+            let ram_fill = (track_w * (vm.sys.ram_pct as f32 / 100.0)).clamp(4.0, track_w);
             self.fill_rounded(pm, s, rx + 2.0, body_y + 24.0, ram_fill, 5.5, 2.75, ram_col);
 
             let py = body_y + 44.0;
@@ -3861,8 +3869,9 @@ impl IslandRenderer {
                     Align::Left,
                 );
                 if let VoiceUiState::Installing { pct, .. } = &vm.voice_state {
-                    self.fill_rounded(pm, s, x + 16.0, top_y + 72.0, w - 32.0, 6.0, 3.0, (255, 255, 255, 36));
-                    let fw = ((w - 32.0) * (*pct as f32 / 100.0)).clamp(6.0, w - 32.0);
+                    let bar_w = (w - 32.0).max(6.0);
+                    self.fill_rounded(pm, s, x + 16.0, top_y + 72.0, bar_w, 6.0, 3.0, (255, 255, 255, 36));
+                    let fw = (bar_w * (*pct as f32 / 100.0)).clamp(6.0, bar_w);
                     self.fill_rounded(pm, s, x + 16.0, top_y + 72.0, fw, 6.0, 3.0, C_BLUE);
                 }
                 self.draw_pill_btn(
@@ -4908,6 +4917,9 @@ impl IslandRenderer {
         let pm_h = pm.height() as i32;
         let dst = pm.data_mut();
 
+        if sw == 0 || sh == 0 || src.len() < (sw as usize * sh as usize * 4) {
+            return;
+        }
         let x0 = (dx * s).floor() as i32;
         let y0 = (dy * s).floor() as i32;
         let w_px = (dw * s).round().max(1.0) as i32;
@@ -5842,6 +5854,9 @@ fn composite_layer_clipped(
     let a_q = (alpha * 256.0).round().clamp(0.0, 256.0) as u32;
     let fast_y0 = (py0 + if notch { 2.0 } else { rad + 1.5 }).ceil() as i32;
     let fast_y1 = (py1 - rad - 1.5).floor() as i32;
+    if lw_i <= 0 || lh_i <= 0 || layer.bgra.len() < (layer.w as usize * layer.h as usize * 4) {
+        return;
+    }
     let safe_x0 = (px0 + rad + 1.5).ceil() as i32;
     let safe_x1 = (px1 - rad - 1.5).floor() as i32;
     let inner_y0 = (py0 + 2.0).ceil() as i32;
@@ -6040,5 +6055,80 @@ mod tests {
         println!("Apple Sing Lyrics full redraw @1.25x: {avg_lyric_ms:.3} ms (60 Hz = 16.67 ms, 120 Hz = 8.33 ms)");
         let lyric_limit = if cfg!(debug_assertions) { 120.0 } else { 16.0 };
         assert!(avg_lyric_ms < lyric_limit, "Apple Sing lyric redraw too slow: {avg_lyric_ms:.2}ms (limit {lyric_limit}ms)");
+    }
+
+    #[test]
+    fn hud_and_voice_from_mini_width_never_panics() {
+        let mut renderer = IslandRenderer::new();
+        let mut hits = Vec::new();
+        let huds = [
+            HudKind::Volume { pct: 42, muted: false },
+            HudKind::Volume { pct: 0, muted: true },
+            HudKind::Brightness { pct: 75 },
+            HudKind::Charger { pct: 88, charging: true },
+            HudKind::AudioDevice {
+                name: "AirPods Pro".into(),
+                is_bluetooth: true,
+                battery_pct: Some(85),
+            },
+        ];
+        let widths = [48.0f32, 72.0, 78.0, 84.0, 110.0, 248.0];
+        let heights = [9.0f32, 12.0, 24.0, 38.0];
+
+        for hud in &huds {
+            for &w in &widths {
+                for &h in &heights {
+                    let mut vm = IslandViewModel::new(UiConfig::default());
+                    vm.peek_retracted = true;
+                    vm.cur_w = w;
+                    vm.cur_h = h;
+                    vm.cur_r = 18.0;
+                    vm.hud = Some(hud.clone());
+                    let (lw, lh) = IslandRenderer::canvas_size(&vm, CanvasMode::Compact);
+                    let fb_w = ((lw * 1.25).round() as u32).max(16);
+                    let fb_h = ((lh * 1.25).round() as u32).max(16);
+                    let mut buf = vec![0u8; (fb_w * fb_h * 4) as usize];
+                    renderer.invalidate_all();
+                    renderer.reset_dirty_rect();
+                    renderer.compose_apple_frame_bgra(
+                        &vm,
+                        1.25,
+                        CanvasMode::Compact,
+                        &mut buf,
+                        fb_w,
+                        fb_h,
+                        &mut hits,
+                    );
+                }
+            }
+        }
+
+        for state in [
+            VoiceUiState::Recording { elapsed_sec: 1.4, level: 0.65 },
+            VoiceUiState::Transcribing,
+            VoiceUiState::Installing { pct: 48, stage: "model".into() },
+        ] {
+            let mut vm = IslandViewModel::new(UiConfig::default());
+            vm.peek_retracted = true;
+            vm.cur_w = 78.0;
+            vm.cur_h = 12.0;
+            vm.cur_r = 18.0;
+            vm.voice_state = state;
+            let (lw, lh) = IslandRenderer::canvas_size(&vm, CanvasMode::Compact);
+            let fb_w = ((lw * 1.25).round() as u32).max(16);
+            let fb_h = ((lh * 1.25).round() as u32).max(16);
+            let mut buf = vec![0u8; (fb_w * fb_h * 4) as usize];
+            renderer.invalidate_all();
+            renderer.reset_dirty_rect();
+            renderer.compose_apple_frame_bgra(
+                &vm,
+                1.25,
+                CanvasMode::Compact,
+                &mut buf,
+                fb_w,
+                fb_h,
+                &mut hits,
+            );
+        }
     }
 }

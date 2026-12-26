@@ -828,6 +828,9 @@ mod imp {
 
     pub fn send_ctrl_v() {
         unsafe {
+            // Release Alt/Shift first in case user just released the Alt+Shift+Space hotkey
+            keybd_event(0x12, 0, KEYEVENTF_KEYUP, 0);
+            keybd_event(0x10, 0, KEYEVENTF_KEYUP, 0);
             keybd_event(0x11, 0, 0, 0);
             keybd_event(0x56, 0, 0, 0);
             keybd_event(0x56, 0, KEYEVENTF_KEYUP, 0);

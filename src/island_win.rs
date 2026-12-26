@@ -93,8 +93,8 @@ mod imp {
         suppress_osd_hwnd, sync_autostart_entry, trim_working_set, wide,
     };
     use crate::win_voice::{
-        VoiceRecorder, install_local_ai, is_local_ai_ready, transcribe_wav_local,
-        write_pcm16_mono_wav,
+        VoiceRecorder, has_speech_energy, install_local_ai, is_local_ai_ready,
+        transcribe_wav_local, write_pcm16_mono_wav,
     };
 
     const TIMER_SECOND: usize = 2;
@@ -961,7 +961,10 @@ mod imp {
                 std::thread::spawn(move || {
                     let res = rec.stop_and_take_samples().and_then(|samples| {
                         if samples.len() < 4000 {
-                            return Err("Recording too short — speak a bit longer.".into());
+                            return Err("Recording too short, speak a bit longer.".into());
+                        }
+                        if !has_speech_energy(&samples) {
+                            return Ok(String::new());
                         }
                         let wav = std::env::temp_dir().join("luna-land-voice.wav");
                         write_pcm16_mono_wav(&wav, 16_000, &samples)?;
@@ -1398,18 +1401,23 @@ mod imp {
                                     self.media_clock_rate = snap.playback_rate;
                                     hard_seeked = true;
                                 } else {
-                                    let clamped = if snap.duration > 0.0 {
+                                    let clamped = if snap.duration.is_finite() && snap.duration > 0.0 {
                                         extrap.clamp(0.0, snap.duration)
                                     } else {
                                         extrap.max(0.0)
                                     };
                                     self.media_base_pos = clamped;
                                     self.media_fetched = now_m;
-                                    self.media_clock_rate = if drift.abs() > 0.03 {
-                                        (snap.playback_rate + drift * 0.45)
-                                            .clamp(snap.playback_rate * 0.88, snap.playback_rate * 1.14)
-                                    } else {
+                                    let safe_rate = if snap.playback_rate.is_finite() && snap.playback_rate > 0.05 {
                                         snap.playback_rate
+                                    } else {
+                                        1.0
+                                    };
+                                    self.media_clock_rate = if drift.abs() > 0.03 {
+                                        (safe_rate + drift * 0.45)
+                                            .clamp(safe_rate * 0.88, safe_rate * 1.14)
+                                    } else {
+                                        safe_rate
                                     };
                                 }
                             } else {
@@ -1659,6 +1667,7 @@ mod imp {
                                 self.show_toast("L", "Voice Type", &e);
                             }
                         }
+                        self.renderer.invalidate_all();
                         self.ensure_anim_timer(true);
                         self.paint();
                     }
@@ -1795,6 +1804,14 @@ mod imp {
             if self.poll_tick <= 15 && !self.hidden_for_fullscreen {
                 self.refresh_target_monitor(false);
                 self.ensure_topmost();
+            }
+
+            if self.voice_recorder.is_some()
+                && self
+                    .voice_started_at
+                    .is_some_and(|t| t.elapsed() >= Duration::from_secs(60))
+            {
+                self.toggle_voice_type();
             }
 
             if self.sync_fullscreen_and_zorder() {
@@ -2017,7 +2034,8 @@ mod imp {
                 self.vel_y += ay * sub_dt;
                 self.vm.cur_w = (self.vm.cur_w + self.vel_w * sub_dt).max(48.0);
                 self.vm.cur_h = (self.vm.cur_h + self.vel_h * sub_dt).max(9.0);
-                self.vm.cur_r = (self.vm.cur_r + self.vel_r * sub_dt).clamp(4.0, self.vm.cur_h * 0.5);
+                self.vm.cur_r = (self.vm.cur_r + self.vel_r * sub_dt)
+                    .clamp(4.0, (self.vm.cur_h * 0.5).max(4.0));
                 self.vm.cur_y = (self.vm.cur_y + self.vel_y * sub_dt).clamp(0.0, 6.0);
             }
 

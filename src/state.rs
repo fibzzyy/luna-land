@@ -157,7 +157,7 @@ impl UiConfig {
         self.monitor_mode = if valid_mon { mm } else { default_monitor_mode() };
         for todo in &mut self.todos {
             if let Some(d) = &todo.day {
-                if d.len() > 10 && d.contains('T') {
+                if d.len() > 10 && d.is_char_boundary(10) && d.contains('T') {
                     todo.day = Some(d[..10].to_string());
                 } else if d.starts_with("/Date(") {
                     todo.day = parse_ms_json_date(d);
@@ -467,7 +467,7 @@ pub fn parse_ics(raw: &str, tz_offset_hours: i32) -> Vec<TodoItem> {
                 }
             }
         }
-        if title.is_empty() || start_val.len() < 8 {
+        if title.is_empty() || start_val.len() < 8 || !start_val.is_ascii() {
             continue;
         }
         let Ok(y) = start_val[0..4].parse::<i32>() else { continue };

@@ -1,6 +1,6 @@
 [package]
 name = "luna-land"
-version = "0.3.0"
+version = "0.3.1"
 edition = "2024"
 description = "Native Apple-style Dynamic Island for Windows (<5 MB idle RAM) with live lyrics, audio switcher, multi-monitor, offline phone transfer, and AI Agent bridge."
 license = "MIT"
