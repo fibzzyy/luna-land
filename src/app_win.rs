@@ -28,7 +28,7 @@ static GEIST_BOLD: &[u8] = include_bytes!("assets/Geist-SemiBold.ttf");
 static LUNARE_MARK_BLACK: &[u8] = include_bytes!("assets/lunare-mark-black.png");
 
 const APP_W: f32 = 880.0;
-const APP_H: f32 = 560.0;
+const APP_H: f32 = 604.0;
 const SIDEBAR_W: f32 = 216.0;
 
 const C_SIDEBAR: (u8, u8, u8, u8) = (238, 238, 233, 255);
@@ -69,6 +69,9 @@ enum AppAction {
     SetShape(bool),
     ToggleIslandPreview,
     ToggleAutoLyrics,
+    ToggleLyricsTranslate,
+    ToggleClockDate,
+    ToggleDownloadsPill,
     ToggleAutoPeek,
     ToggleHudOsd,
     ToggleFullscreenHide,
@@ -277,7 +280,10 @@ impl AppRenderer {
 
             let fg = if active || hov { C_INK } else { C_MUTED };
             self.draw_nav_icon(pm, s, icon_id, ix + 13.0, ny + ih * 0.5, fg);
-            self.draw_text(pm, s, label, ix + 37.0, ny + ih * 0.5, iw - 48.0, 12.8, active, fg, Align::Left);
+            self.draw_text(pm, s, label, ix + 37.0, ny + ih * 0.5, iw - 62.0, 12.8, active, fg, Align::Left);
+            if icon_id == 3 && matches!(vm.update_state, AppUpdateState::Available(_)) {
+                self.fill_circle(pm, s, ix + iw - 14.0, ny + ih * 0.5, 4.0, (10, 132, 255, 255));
+            }
             hits.push(Hit { x: ix, y: ny, w: iw, h: ih, action });
             ny += ih + 4.0;
         }
@@ -371,10 +377,32 @@ impl AppRenderer {
     #[allow(clippy::too_many_arguments)]
     fn draw_island_view(&mut self, pm: &mut Pixmap, s: f32, vm: &AppVm, x: f32, y: f32, w: f32, _h: f32, hits: &mut Vec<Hit>) {
         let en = vm.config.is_en();
-        self.draw_text(pm, s, "Dynamic Island", x, y + 14.0, 260.0, 19.5, true, C_INK, Align::Left);
+        self.draw_text(pm, s, "Dynamic Island", x, y + 12.0, 260.0, 19.5, true, C_INK, Align::Left);
 
-        let sy = y + 40.0;
-        let sh = 104.0;
+        if let AppUpdateState::Available(ref r) = vm.update_state {
+            let lbl = if en {
+                format!("Update v{} Available", r.latest_version)
+            } else {
+                format!("Update v{} Tersedia", r.latest_version)
+            };
+            let bw = 166.0;
+            self.draw_primary_btn(
+                pm,
+                s,
+                vm,
+                x + w - bw,
+                y - 2.0,
+                bw,
+                28.0,
+                14.0,
+                &lbl,
+                AppAction::Nav(NavTab::Update),
+                hits,
+            );
+        }
+
+        let sy = y + 34.0;
+        let sh = 96.0;
         let gap = 14.0;
         let cw = (w - gap) * 0.5;
 
@@ -402,41 +430,41 @@ impl AppRenderer {
             );
 
             let mx = sx + 14.0;
-            let my = sy + 12.0;
+            let my = sy + 10.0;
             let mw = cw - 28.0;
-            let mh = 44.0;
+            let mh = 40.0;
             self.fill_rounded(pm, s, mx, my, mw, mh, 8.0, (242, 242, 237, 255));
             self.stroke_rounded(pm, s, mx, my, mw, mh, 8.0, 1.0, (230, 230, 224, 255));
-            self.fill_circle(pm, s, mx + 12.0, my + 10.0, 2.2, (206, 206, 200, 255));
-            self.fill_circle(pm, s, mx + 20.0, my + 10.0, 2.2, (206, 206, 200, 255));
-            self.fill_rounded(pm, s, mx + mw - 30.0, my + 8.0, 20.0, 4.0, 2.0, (206, 206, 200, 255));
+            self.fill_circle(pm, s, mx + 12.0, my + 9.0, 2.2, (206, 206, 200, 255));
+            self.fill_circle(pm, s, mx + 20.0, my + 9.0, 2.2, (206, 206, 200, 255));
+            self.fill_rounded(pm, s, mx + mw - 30.0, my + 7.0, 20.0, 4.0, 2.0, (206, 206, 200, 255));
 
             let pill_w = 88.0;
             let px = mx + (mw - pill_w) * 0.5;
             if is_notch {
-                self.fill_rounded(pm, s, px, my, pill_w, 20.0, 7.0, C_INK);
+                self.fill_rounded(pm, s, px, my, pill_w, 19.0, 7.0, C_INK);
                 self.fill_rect(pm, s, px, my, pill_w, 8.0, C_INK);
-                self.fill_circle(pm, s, px + pill_w - 13.0, my + 10.0, 2.5, (64, 68, 78, 255));
+                self.fill_circle(pm, s, px + pill_w - 13.0, my + 9.5, 2.5, (64, 68, 78, 255));
             } else {
-                self.fill_rounded(pm, s, px, my + 7.0, pill_w, 19.0, 9.5, C_INK);
-                self.fill_circle(pm, s, px + pill_w - 13.0, my + 16.5, 2.5, (64, 68, 78, 255));
+                self.fill_rounded(pm, s, px, my + 6.0, pill_w, 18.0, 9.0, C_INK);
+                self.fill_circle(pm, s, px + pill_w - 13.0, my + 15.0, 2.5, (64, 68, 78, 255));
             }
 
-            self.draw_text(pm, s, title, sx + 14.0, sy + 72.0, cw - 52.0, 13.0, true, C_INK, Align::Left);
-            self.draw_text(pm, s, sub, sx + 14.0, sy + 88.5, cw - 52.0, 11.2, false, C_MUTED, Align::Left);
+            self.draw_text(pm, s, title, sx + 14.0, sy + 64.0, cw - 52.0, 12.8, true, C_INK, Align::Left);
+            self.draw_text(pm, s, sub, sx + 14.0, sy + 80.5, cw - 52.0, 11.0, false, C_MUTED, Align::Left);
 
             if selected {
                 let bx = sx + cw - 24.0;
-                let by = sy + 80.0;
+                let by = sy + 72.0;
                 self.fill_circle(pm, s, bx, by, 9.0, C_INK);
                 self.stroke_polyline(pm, s, &[(bx - 3.6, by + 0.2), (bx - 1.0, by + 2.8), (bx + 3.8, by - 2.6)], 1.6, C_CARD);
             }
             hits.push(Hit { x: sx, y: sy, w: cw, h: sh, action: AppAction::SetShape(is_notch) });
         }
 
-        let gy = sy + sh + 10.0;
-        let row_h = 41.0;
-        let rows: [(&str, &str, bool, AppAction); 6] = [
+        let gy = sy + sh + 9.0;
+        let row_h = 35.0;
+        let rows: [(&str, &str, bool, AppAction); 9] = [
             (
                 if en { "Island HUD" } else { "HUD Island" },
                 if en { "Volume, audio device, charger & brightness without Windows popup" } else { "Suara, perangkat audio, charger & kecerahan tanpa popup Windows" },
@@ -444,16 +472,34 @@ impl AppRenderer {
                 AppAction::ToggleHudOsd,
             ),
             (
+                if en { "Synced Lyrics" } else { "Lirik Sinkron" },
+                if en { "Multi-candidate synced lyrics with saved per-song timing offset" } else { "Lirik berjalan multi-versi dengan offset tersimpan tiap lagu" },
+                vm.config.auto_lyrics,
+                AppAction::ToggleAutoLyrics,
+            ),
+            (
+                if en { "Translate Foreign Lyrics" } else { "Terjemahan Lirik Asing" },
+                if en { "Show subtle translated line below synced lyrics (cached offline)" } else { "Tampilkan terjemahan halus di bawah lirik asing (ber-cache lokal)" },
+                vm.config.lyrics_translate,
+                AppAction::ToggleLyricsTranslate,
+            ),
+            (
+                if en { "Show Date in Clock Pill" } else { "Tanggal di Jam Idle" },
+                if en { "Display short day and date next to clock when idle" } else { "Tampilkan hari dan tanggal singkat di samping jam saat idle" },
+                vm.config.clock_show_date,
+                AppAction::ToggleClockDate,
+            ),
+            (
+                if en { "Monitor Active Downloads" } else { "Pantau Unduhan di Pill" },
+                if en { "Only shows live active browser downloads (ignores stale files)" } else { "Hanya tampilkan unduhan browser yang sedang aktif berjalan" },
+                vm.config.show_downloads_pill,
+                AppAction::ToggleDownloadsPill,
+            ),
+            (
                 if en { "Auto-Shrink on Maximized" } else { "Mengecil Otomatis" },
                 if en { "Slim bar when maximized (or double-click Island anytime)" } else { "Jadi tipis saat jendela penuh (atau klik 2x Island)" },
                 vm.config.auto_peek,
                 AppAction::ToggleAutoPeek,
-            ),
-            (
-                if en { "Synced Lyrics" } else { "Lirik Sinkron" },
-                if en { "Live karaoke lyrics automatically when playing music" } else { "Tampilkan lirik berjalan otomatis saat memutar lagu" },
-                vm.config.auto_lyrics,
-                AppAction::ToggleAutoLyrics,
             ),
             (
                 if en { "Hide in Fullscreen" } else { "Sembunyi saat Fullscreen" },
@@ -463,7 +509,7 @@ impl AppRenderer {
             ),
             (
                 if en { "Island Notifications" } else { "Notifikasi Island" },
-                if en { "Compact alert when files arrive or downloads finish" } else { "Banner singkat saat file masuk atau unduhan selesai" },
+                if en { "Compact alert for files, downloads, and new app updates" } else { "Banner singkat untuk file masuk, unduhan, dan pengingat update" },
                 !vm.config.silent,
                 AppAction::ToggleSilent,
             ),
@@ -482,44 +528,44 @@ impl AppRenderer {
         for (i, (title, sub, val, act)) in rows.into_iter().enumerate() {
             let ry = gy + i as f32 * row_h;
             if in_rect(vm.hover, x, ry, w, row_h) {
-                self.fill_rounded(pm, s, x + 4.0, ry + 3.0, w - 8.0, row_h - 6.0, 8.0, C_ROW_HOV);
+                self.fill_rounded(pm, s, x + 4.0, ry + 2.0, w - 8.0, row_h - 4.0, 8.0, C_ROW_HOV);
             }
             if i > 0 {
                 self.fill_rect(pm, s, x + 16.0, ry, w - 32.0, 1.0, C_DIVIDER);
             }
-            self.draw_text(pm, s, title, x + 16.0, ry + 14.5, w - 84.0, 12.5, true, C_INK, Align::Left);
-            self.draw_text(pm, s, sub, x + 16.0, ry + 29.0, w - 84.0, 10.8, false, C_MUTED, Align::Left);
-            self.draw_toggle(pm, s, x + w - 54.0, ry + 9.5, val);
+            self.draw_text(pm, s, title, x + 16.0, ry + 12.0, w - 84.0, 12.0, true, C_INK, Align::Left);
+            self.draw_text(pm, s, sub, x + 16.0, ry + 25.0, w - 84.0, 10.4, false, C_MUTED, Align::Left);
+            self.draw_toggle(pm, s, x + w - 54.0, ry + 6.5, val);
             hits.push(Hit { x, y: ry, w, h: row_h, action: act });
         }
 
-        let fy = gy + gh + 10.0;
-        let fh = 94.0;
+        let fy = gy + gh + 9.0;
+        let fh = 84.0;
         self.fill_rounded(pm, s, x, fy, w, fh, 12.0, C_CARD);
         self.stroke_rounded(pm, s, x, fy, w, fh, 12.0, 1.0, C_BORDER);
 
-        self.draw_text(pm, s, if en { "Display Monitor" } else { "Layar Tampilan" }, x + 16.0, fy + 16.0, 260.0, 12.5, true, C_INK, Align::Left);
-        self.draw_text(pm, s, if en { "Multi-monitor placement · Voice Type: Alt+Shift+Space" } else { "Posisi multi-monitor · Ketik Suara: Alt+Shift+Space" }, x + 16.0, fy + 31.5, w - 180.0, 10.8, false, C_MUTED, Align::Left);
+        self.draw_text(pm, s, if en { "Display Monitor" } else { "Layar Tampilan" }, x + 16.0, fy + 14.0, 260.0, 12.2, true, C_INK, Align::Left);
+        self.draw_text(pm, s, if en { "Multi-monitor placement · Voice Type: Alt+Shift+Space" } else { "Posisi multi-monitor · Ketik Suara: Alt+Shift+Space" }, x + 16.0, fy + 28.0, w - 180.0, 10.5, false, C_MUTED, Align::Left);
         let mon_lbl = match vm.config.monitor_mode.as_str() {
             "cursor" => if en { "Follow Cursor".into() } else { "Ikuti Kursor".into() },
             "primary" => if en { "Primary".into() } else { "Utama".into() },
             n => format!("Monitor {n}"),
         };
-        self.draw_secondary_btn(pm, s, vm, x + w - 144.0, fy + 8.5, 128.0, 30.0, &mon_lbl, false, AppAction::CycleMonitorMode, hits);
+        self.draw_secondary_btn(pm, s, vm, x + w - 144.0, fy + 6.0, 128.0, 28.0, &mon_lbl, false, AppAction::CycleMonitorMode, hits);
 
-        let f2y = fy + 47.0;
+        let f2y = fy + 42.0;
         self.fill_rect(pm, s, x + 16.0, f2y, w - 32.0, 1.0, C_DIVIDER);
-        self.draw_text(pm, s, if en { "Focus Duration" } else { "Durasi Fokus" }, x + 16.0, f2y + 16.0, 260.0, 12.5, true, C_INK, Align::Left);
-        self.draw_text(pm, s, if en { "Pomodoro timer in Dynamic Island" } else { "Timer Pomodoro di Dynamic Island" }, x + 16.0, f2y + 31.5, 280.0, 10.8, false, C_MUTED, Align::Left);
+        self.draw_text(pm, s, if en { "Focus Duration" } else { "Durasi Fokus" }, x + 16.0, f2y + 14.0, 260.0, 12.2, true, C_INK, Align::Left);
+        self.draw_text(pm, s, if en { "Pomodoro timer in Dynamic Island" } else { "Timer Pomodoro di Dynamic Island" }, x + 16.0, f2y + 28.0, 280.0, 10.5, false, C_MUTED, Align::Left);
 
         self.draw_segmented(
             pm,
             s,
             vm,
             x + w - 236.0,
-            f2y + 8.5,
+            f2y + 6.5,
             220.0,
-            30.0,
+            28.0,
             &[
                 ("15m", vm.config.focus_minutes == 15, AppAction::SetFocusMin(15)),
                 ("25m", vm.config.focus_minutes == 25, AppAction::SetFocusMin(25)),
@@ -1153,6 +1199,15 @@ impl AppRenderer {
             } else {
                 self.draw_primary_btn(pm, s, vm, x + w - 140.0, c1y + 26.0, 122.0, 34.0, 9.0, if en { "Open Release" } else { "Buka Rilis" }, AppAction::OpenReleaseUrl, hits);
             }
+        } else if let AppUpdateState::Downloading(pct) = vm.update_state {
+            self.fill_rounded(pm, s, x + w - 144.0, c1y + 26.0, 126.0, 34.0, 9.0, C_SUBTLE);
+            self.stroke_rounded(pm, s, x + w - 144.0, c1y + 26.0, 126.0, 34.0, 9.0, 1.0, C_BORDER);
+            let lbl = if en { format!("Updating {pct}%") } else { format!("Mengunduh {pct}%") };
+            self.draw_text(pm, s, &lbl, x + w - 144.0, c1y + 43.0, 126.0, 12.0, true, C_MUTED, Align::Center);
+        } else if matches!(vm.update_state, AppUpdateState::Checking) {
+            self.fill_rounded(pm, s, x + w - 144.0, c1y + 26.0, 126.0, 34.0, 9.0, C_SUBTLE);
+            self.stroke_rounded(pm, s, x + w - 144.0, c1y + 26.0, 126.0, 34.0, 9.0, 1.0, C_BORDER);
+            self.draw_text(pm, s, if en { "Checking..." } else { "Memeriksa..." }, x + w - 144.0, c1y + 43.0, 126.0, 12.0, true, C_MUTED, Align::Center);
         } else {
             self.draw_primary_btn(pm, s, vm, x + w - 144.0, c1y + 26.0, 126.0, 34.0, 9.0, if en { "Check Update" } else { "Cek Pembaruan" }, AppAction::CheckUpdate, hits);
         }
@@ -1168,7 +1223,7 @@ impl AppRenderer {
                 AppUpdateState::Idle => if en { "Checks GitHub Releases directly via native HTTPS." } else { "Memeriksa rilis terbaru langsung dari GitHub Releases." }.into(),
                 AppUpdateState::Checking => if en { "Checking for updates…" } else { "Memeriksa pembaruan…" }.into(),
                 AppUpdateState::UpToDate => if en { "You are on the latest version." } else { "Kamu sudah memakai versi terbaru." }.into(),
-                AppUpdateState::Available(r) => format!("v{} {} — {}", r.latest_version, if en { "available" } else { "tersedia" }, r.notes),
+                AppUpdateState::Available(r) => format!("v{} {} · {}", r.latest_version, if en { "available" } else { "tersedia" }, r.notes),
                 AppUpdateState::Downloading(_) => String::new(),
                 AppUpdateState::Error(e) => e.clone(),
             };
@@ -1953,14 +2008,26 @@ mod host {
         fn sync_state(&mut self) {
             self.vm.memory = memory_metrics();
             self.vm.config = self.app.config.lock().unwrap().clone();
-            self.vm.autostart = crate::win_system::is_autostart_enabled();
             self.vm.autostart = self.vm.config.auto_start;
-            self.vm.phone_port = self.app.phone_port.load(Ordering::SeqCst);
+            let next_port = self.app.phone_port.load(Ordering::SeqCst);
+            let port_changed = self.vm.phone_port != next_port;
+            self.vm.phone_port = next_port;
+
+            if !matches!(self.vm.update_state, AppUpdateState::Checking | AppUpdateState::Downloading(_)) {
+                if let Some(info) = self.app.last_update.lock().unwrap().clone() {
+                    if info.update_available {
+                        self.vm.latest_release = Some(info.clone());
+                        self.vm.update_state = AppUpdateState::Available(info);
+                    } else if matches!(self.vm.update_state, AppUpdateState::Idle) {
+                        self.vm.update_state = AppUpdateState::UpToDate;
+                    }
+                }
+            }
 
             let lib = self.app.library.lock().unwrap();
             let direct = crate::shared::current_direct_ap(&self.app);
             let direct_changed = self.vm.direct_ap.as_ref().map(|d| &d.ssid) != direct.as_ref().map(|d| &d.ssid);
-            let pair_changed = self.vm.pairing_key != lib.pairing || direct_changed;
+            let pair_changed = self.vm.pairing_key != lib.pairing || port_changed || direct_changed;
             self.vm.pairing_key = lib.pairing.clone();
             if direct_changed {
                 if let Some(ref d) = direct {
@@ -2064,6 +2131,18 @@ mod host {
                 AppAction::ToggleIslandPreview => crate::island_win::toggle_island_from_app(),
                 AppAction::ToggleAutoLyrics => {
                     self.vm.config.auto_lyrics = !self.vm.config.auto_lyrics;
+                    self.save_cfg();
+                }
+                AppAction::ToggleLyricsTranslate => {
+                    self.vm.config.lyrics_translate = !self.vm.config.lyrics_translate;
+                    self.save_cfg();
+                }
+                AppAction::ToggleClockDate => {
+                    self.vm.config.clock_show_date = !self.vm.config.clock_show_date;
+                    self.save_cfg();
+                }
+                AppAction::ToggleDownloadsPill => {
+                    self.vm.config.show_downloads_pill = !self.vm.config.show_downloads_pill;
                     self.save_cfg();
                 }
                 AppAction::ToggleAutoPeek => {
@@ -2309,6 +2388,9 @@ mod host {
                     }
                 }
                 AppAction::CheckUpdate => {
+                    if matches!(self.vm.update_state, AppUpdateState::Checking | AppUpdateState::Downloading(_)) {
+                        return;
+                    }
                     self.vm.update_state = AppUpdateState::Checking;
                     let repo = self.vm.config.update_repo.clone();
                     let tx = self.bg_tx.clone();
@@ -2320,6 +2402,9 @@ mod host {
                     });
                 }
                 AppAction::InstallUpdate => {
+                    if matches!(self.vm.update_state, AppUpdateState::Downloading(_)) {
+                        return;
+                    }
                     let Some(info) = self.vm.latest_release.clone() else { return };
                     let Some(url) = info.asset_url else {
                         let _ = shell_open(&info.release_url);
@@ -2376,7 +2461,11 @@ mod host {
                         }
                     }
                 }
-                AppAction::QuitAll => std::process::exit(0),
+                AppAction::QuitAll => {
+                    crate::island_win::quit_island_from_app();
+                    unsafe { DestroyWindow(self.hwnd) };
+                    return;
+                }
             }
             unsafe { InvalidateRect(self.hwnd, std::ptr::null(), 0) };
         }
@@ -2533,7 +2622,7 @@ mod host {
             }
             WM_MOUSEWHEEL => {
                 let delta = ((wparam >> 16) as i16) as i32;
-                st.vm.scroll_y = (st.vm.scroll_y - (delta as f32 / 120.0) * 38.0).max(0.0);
+                st.vm.scroll_y = (st.vm.scroll_y - (delta as f32 / 120.0) * 38.0).clamp(0.0, 900.0);
                 unsafe { InvalidateRect(hwnd, std::ptr::null(), 0) };
                 return 0;
             }
@@ -2591,7 +2680,11 @@ mod host {
                         },
                         BgMsg::Progress(pct) => st.vm.update_state = AppUpdateState::Downloading(pct),
                         BgMsg::Finished(res) => match res {
-                            Ok(_) => std::process::exit(0),
+                            Ok(_) => {
+                                crate::island_win::quit_island_from_app();
+                                unsafe { DestroyWindow(hwnd) };
+                                return 0;
+                            }
                             Err(e) => st.vm.update_state = AppUpdateState::Error(e),
                         },
                         BgMsg::DirectApReady(res) => {

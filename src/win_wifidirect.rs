@@ -53,7 +53,7 @@ mod imp {
                 }
 
                 let attempt = start_publisher(true, saved_creds.as_ref()).or_else(|e1| {
-                    if e1.contains("Wi-Fi laptop") || e1.contains("ResourceInUse") {
+                    if should_abort_without_retry(&e1) {
                         Err(e1)
                     } else {
                         start_publisher(false, None)
@@ -273,6 +273,12 @@ mod imp {
             .collect()
     }
 
+    pub(crate) fn should_abort_without_retry(err: &str) -> bool {
+        err.contains("Wi-Fi laptop")
+            || err.contains("ResourceInUse")
+            || err.contains("sedang dipakai")
+    }
+
     pub(crate) fn pick_wfd_gateway_ip(now_ips: &[Ipv4Addr], pre_ips: &HashSet<Ipv4Addr>) -> Option<Ipv4Addr> {
         if let Some(&ip) = now_ips.iter().find(|ip| ip.octets() == [192, 168, 137, 1]) {
             return Some(ip);
@@ -283,10 +289,17 @@ mod imp {
         }) {
             return Some(ip);
         }
-        now_ips
+        if let Some(ip) = now_ips
             .iter()
             .copied()
             .find(|ip| ip.is_private() && !pre_ips.contains(ip))
+        {
+            return Some(ip);
+        }
+        now_ips
+            .iter()
+            .copied()
+            .find(|ip| ip.is_link_local() && !pre_ips.contains(ip))
     }
 
     pub(crate) fn build_dhcp_reply(req: &[u8], server_ip: Ipv4Addr) -> Option<Vec<u8>> {
@@ -369,12 +382,15 @@ mod imp {
 
     fn run_micro_dhcp(server_ip: Ipv4Addr, stop: Arc<AtomicBool>) {
         let mut sock = None;
-        for _ in 0..8 {
+        for _ in 0..40 {
+            if stop.load(Ordering::Relaxed) {
+                return;
+            }
             if let Ok(s) = UdpSocket::bind(SocketAddrV4::new(server_ip, 67)) {
                 sock = Some(s);
                 break;
             }
-            std::thread::sleep(Duration::from_millis(120));
+            std::thread::sleep(Duration::from_millis(250));
         }
         let Some(socket) = sock else {
             return;
@@ -450,6 +466,28 @@ mod tests {
             super::imp::pick_wfd_gateway_ip(&after, &pre),
             Some(Ipv4Addr::new(192, 168, 137, 1))
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn pick_wfd_ip_accepts_newly_assigned_apipa_and_aborts_resource_in_use() {
+        use std::collections::HashSet;
+        use std::net::Ipv4Addr;
+
+        let pre: HashSet<Ipv4Addr> = [Ipv4Addr::new(192, 168, 0, 106)].into_iter().collect();
+        let now = vec![
+            Ipv4Addr::new(192, 168, 0, 106),
+            Ipv4Addr::new(169, 254, 88, 1),
+        ];
+        assert_eq!(
+            super::imp::pick_wfd_gateway_ip(&now, &pre),
+            Some(Ipv4Addr::new(169, 254, 88, 1))
+        );
+        assert!(super::imp::should_abort_without_retry(
+            "Wi-Fi Direct sedang dipakai (matikan Mobile Hotspot Windows dulu)."
+        ));
+        assert!(super::imp::should_abort_without_retry("Wi-Fi laptop mati!"));
+        assert!(!super::imp::should_abort_without_retry("custom ssid rejected"));
     }
 
     #[cfg(windows)]

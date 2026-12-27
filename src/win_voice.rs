@@ -316,8 +316,9 @@ impl VoiceRecorder {
                     Err(e)
                 }
                 Err(_) => {
+                    // Detach the hung audio driver thread instead of blocking the UI thread.
                     stop_flag.store(true, Ordering::Release);
-                    let _ = handle.join();
+                    drop(handle);
                     Err("Microphone open timed out".into())
                 }
             }
@@ -480,6 +481,7 @@ mod imp {
                 if (flags & WHDR_DONE) != 0 {
                     got_any = true;
                     let recorded = (hdrs[i].dw_bytes_recorded as usize).min(CHUNK_BYTES);
+                    hdrs[i].dw_bytes_recorded = 0;
                     let count = recorded / 2;
                     if count > 0 {
                         let mut sum_sq = 0.0f64;
@@ -503,7 +505,6 @@ mod imp {
                         }
                     }
                     if !stop_flag.load(Ordering::Acquire) {
-                        hdrs[i].dw_bytes_recorded = 0;
                         unsafe {
                             waveInAddBuffer(hwi, &mut hdrs[i], hdr_sz);
                         }

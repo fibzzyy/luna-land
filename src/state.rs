@@ -70,12 +70,28 @@ pub struct UiConfig {
     pub saved_direct_pass: String,
     #[serde(alias = "MonitorMode", default = "default_monitor_mode")]
     pub monitor_mode: String,
+    #[serde(alias = "ShowClockIdle", default = "default_true")]
+    pub show_clock_idle: bool,
+    #[serde(alias = "ClockShowDate", default)]
+    pub clock_show_date: bool,
+    #[serde(alias = "ShowDownloadsPill", default = "default_true")]
+    pub show_downloads_pill: bool,
+    #[serde(alias = "LyricsTranslate", default)]
+    pub lyrics_translate: bool,
+    #[serde(alias = "LyricGlobalOffset", default)]
+    pub lyric_global_offset: f64,
+    #[serde(alias = "SnoozedUpdateUntil", default)]
+    pub snoozed_update_until: u64,
     #[serde(alias = "Todos")]
     pub todos: Vec<TodoItem>,
 }
 
 fn default_monitor_mode() -> String {
     "primary".into()
+}
+
+fn default_true() -> bool {
+    true
 }
 
 impl Default for UiConfig {
@@ -105,6 +121,12 @@ impl Default for UiConfig {
             saved_direct_ssid: String::new(),
             saved_direct_pass: String::new(),
             monitor_mode: default_monitor_mode(),
+            show_clock_idle: true,
+            clock_show_date: false,
+            show_downloads_pill: true,
+            lyrics_translate: false,
+            lyric_global_offset: 0.0,
+            snoozed_update_until: 0,
             todos: Vec::new(),
         }
     }
@@ -141,6 +163,7 @@ impl UiConfig {
             self.language = "id".into();
         }
         self.focus_minutes = self.focus_minutes.clamp(1, 180);
+        self.lyric_global_offset = self.lyric_global_offset.clamp(-5.0, 5.0);
         self.water_minutes = self.water_minutes.clamp(0, 1440);
         self.eye_minutes = self.eye_minutes.clamp(0, 1440);
         if find_city(&self.city).is_none() {
@@ -376,6 +399,33 @@ pub struct LyricLine {
     pub text: String,
 }
 
+fn strip_enhanced_lrc_tags(raw: &str) -> String {
+    if !raw.contains('<') {
+        return raw.trim().to_string();
+    }
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    while let Some(a) = rest.find('<') {
+        out.push_str(&rest[..a]);
+        let after = &rest[a + 1..];
+        if let Some(b) = after.find('>') {
+            let inner = after[..b].trim();
+            let is_time_tag = inner.contains(':')
+                && inner
+                    .chars()
+                    .all(|c| c.is_ascii_digit() || matches!(c, ':' | '.' | ' '));
+            if is_time_tag {
+                rest = &after[b + 1..];
+                continue;
+            }
+        }
+        out.push('<');
+        rest = after;
+    }
+    out.push_str(rest);
+    out.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
 pub fn parse_lrc(raw: &str) -> Vec<LyricLine> {
     let mut out = Vec::new();
     let mut offset_ms = 0.0f64;
@@ -403,12 +453,12 @@ pub fn parse_lrc(raw: &str) -> Vec<LyricLine> {
             }
             rest = &after_open[close + 1..];
         }
-        let text = rest.trim();
+        let text = strip_enhanced_lrc_tags(rest);
         if !stamps.is_empty() {
             for seconds in stamps {
                 out.push(LyricLine {
                     seconds,
-                    text: text.to_string(),
+                    text: text.clone(),
                 });
             }
         }
@@ -513,15 +563,132 @@ pub fn format_bytes(bytes: u64) -> String {
     }
 }
 
+pub fn now_unix_epoch() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// Only treat a `.crdownload` or `.part` file as an active browser download if it was
+/// modified recently (<= 45s) OR its byte size actually grew since the previous poll.
+/// This prevents old/abandoned partial files in `Downloads` from hijacking the idle clock.
+pub fn is_active_download_file(
+    name: &str,
+    bytes: u64,
+    prev_bytes: Option<u64>,
+    modified_age_secs: Option<u64>,
+) -> bool {
+    let lower = name.to_ascii_lowercase();
+    if !(lower.ends_with(".crdownload") || lower.ends_with(".part")) {
+        return false;
+    }
+    let growing = prev_bytes.is_some_and(|prev| bytes > prev);
+    if growing {
+        return true;
+    }
+    modified_age_secs.is_some_and(|age| age <= 45)
+}
+
+pub fn format_idle_clock_label(lt: LocalTime, show_date: bool, en: bool) -> String {
+    if !show_date {
+        return lt.hhmm();
+    }
+    // 1970-01-01 was Thursday (index 4 where 0 = Sunday)
+    let days = days_from_civil(lt.year, lt.month, lt.day);
+    let dow = (days + 4).rem_euclid(7) as usize;
+    let day_name = if en {
+        ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"][dow]
+    } else {
+        ["Min", "Sen", "Sel", "Rab", "Kam", "Jum", "Sab"][dow]
+    };
+    format!("{day_name} {} · {}", lt.day, lt.hhmm())
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct LyricSyncPref {
+    pub offset: f64,
+    #[serde(default)]
+    pub candidate_idx: usize,
+    #[serde(default)]
+    pub updated_at: u64,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct LyricSyncStore {
+    #[serde(default)]
+    pub entries: std::collections::HashMap<String, LyricSyncPref>,
+}
+
+impl LyricSyncStore {
+    pub fn load(dir: &Path) -> Self {
+        let path = dir.join("lyric-sync.json");
+        let Ok(raw) = std::fs::read_to_string(path) else {
+            return Self::default();
+        };
+        serde_json::from_str(&raw).unwrap_or_default()
+    }
+
+    pub fn save(&self, dir: &Path) -> std::io::Result<()> {
+        std::fs::create_dir_all(dir)?;
+        let tmp = dir.join("lyric-sync.next");
+        let data = serde_json::to_vec_pretty(self).unwrap_or_default();
+        std::fs::write(&tmp, data)?;
+        std::fs::rename(tmp, dir.join("lyric-sync.json"))?;
+        Ok(())
+    }
+
+    pub fn normalize_key(title: &str, artist: &str) -> String {
+        format!(
+            "{}::{}",
+            title.trim().to_ascii_lowercase(),
+            artist.trim().to_ascii_lowercase()
+        )
+    }
+
+    pub fn get(&self, title: &str, artist: &str) -> Option<LyricSyncPref> {
+        let key = Self::normalize_key(title, artist);
+        self.entries.get(&key).cloned()
+    }
+
+    pub fn set(&mut self, title: &str, artist: &str, offset: f64, candidate_idx: usize) {
+        let key = Self::normalize_key(title, artist);
+        if offset.abs() < 0.01 && candidate_idx == 0 {
+            self.entries.remove(&key);
+            return;
+        }
+        self.entries.insert(
+            key,
+            LyricSyncPref {
+                offset: (offset * 10.0).round() / 10.0,
+                candidate_idx,
+                updated_at: now_unix_epoch(),
+            },
+        );
+        if self.entries.len() > 200 {
+            let mut by_age: Vec<(String, u64)> = self
+                .entries
+                .iter()
+                .map(|(k, v)| (k.clone(), v.updated_at))
+                .collect();
+            by_age.sort_by_key(|(_, ts)| *ts);
+            let drop_n = self.entries.len().saturating_sub(200);
+            for (k, _) in by_age.into_iter().take(drop_n) {
+                self.entries.remove(&k);
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn parses_lrc_timestamps_sorted() {
-        let lines = parse_lrc("[01:02.50]Second\n[00:10.00][00:20.00]Repeat\n");
+        let lines = parse_lrc("[01:02.50]Second\n[00:10.00][00:20.00]<00:10.00>Repeat <00:10.50>word\n");
         assert_eq!(lines.len(), 3);
-        assert_eq!(lines[0].text, "Repeat");
+        assert_eq!(lines[0].text, "Repeat word");
         assert!((lines[0].seconds - 10.0).abs() < 0.01);
         assert_eq!(lines[2].text, "Second");
     }
@@ -551,5 +718,52 @@ mod tests {
         assert_eq!(sched.city_label, "Jakarta");
         assert!((240..=305).contains(&sched.slots[0].1));
         assert!((1045..=1105).contains(&sched.slots[4].1));
+    }
+
+    #[test]
+    fn issue1_ignores_stale_orphan_crdownload_and_accepts_active() {
+        // Stale .crdownload from 2 hours ago (7200s) and not growing -> MUST NOT hijack clock!
+        assert!(!is_active_download_file("old_installer.exe.crdownload", 4096, Some(4096), Some(7200)));
+        assert!(!is_active_download_file("abandoned.zip.part", 1024, None, Some(120)));
+        assert!(!is_active_download_file("finished.pdf", 9999, None, Some(1)));
+
+        // Actively modified recently (<= 45s) or growing bytes -> active download!
+        assert!(is_active_download_file("fresh.zip.crdownload", 500_000, None, Some(3)));
+        assert!(is_active_download_file("growing.mp4.part", 2_000_000, Some(1_500_000), Some(60)));
+    }
+
+    #[test]
+    fn idle_clock_date_formatting_id_and_en() {
+        let lt = LocalTime {
+            year: 2026,
+            month: 12,
+            day: 27,
+            hour: 11,
+            minute: 45,
+            second: 0,
+            day_of_year: 361,
+        };
+        assert_eq!(format_idle_clock_label(lt, false, false), "11:45");
+        assert_eq!(format_idle_clock_label(lt, true, false), "Min 27 · 11:45");
+        assert_eq!(format_idle_clock_label(lt, true, true), "Sun 27 · 11:45");
+    }
+
+    #[test]
+    fn lyric_sync_store_persists_per_track_offset_and_candidate() {
+        let dir = std::env::temp_dir().join(format!("luna_sync_test_{}", uuid::Uuid::new_v4().simple()));
+        let mut store = LyricSyncStore::default();
+        store.set("Nights", "Frank Ocean", -1.4, 2);
+        store.save(&dir).expect("save lyric-sync.json");
+
+        let reloaded = LyricSyncStore::load(&dir);
+        let pref = reloaded.get("nights ", " FRANK OCEAN").expect("case-insensitive lookup");
+        assert!((pref.offset - (-1.4)).abs() < 0.01);
+        assert_eq!(pref.candidate_idx, 2);
+
+        // Resetting back to default cleans entry
+        let mut s2 = reloaded;
+        s2.set("Nights", "Frank Ocean", 0.0, 0);
+        assert!(s2.get("Nights", "Frank Ocean").is_none());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

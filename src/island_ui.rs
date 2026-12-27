@@ -3,8 +3,8 @@ use tiny_skia::{
     FillRule, IntSize, LineCap, LineJoin, Paint, Path, PathBuilder, Pixmap, Rect, Stroke, Transform,
 };
 
-use crate::state::{LyricLine, UiConfig, format_bytes};
-use crate::updater::{APP_VERSION, UpdateCheckResult};
+use crate::state::{LyricLine, UiConfig, format_bytes, format_idle_clock_label};
+use crate::updater::{APP_VERSION, LyricCandidate, UpdateCheckResult};
 use crate::win_audio::AudioOutputDevice;
 use crate::win_media::{MediaSnapshot, clean_app_name};
 use crate::win_system::{MemoryMetrics, PrivacyUsage, SystemStats};
@@ -91,6 +91,8 @@ pub enum Action {
     MediaNext,
     ImportLrc,
     OffsetLrc(i32),
+    CycleLyricCandidate,
+    ToggleLyricsTranslate,
     VolDown,
     VolMute,
     VolUp,
@@ -119,6 +121,8 @@ pub enum Action {
     CycleMonitorMode,
     ToggleLanguage,
     ToggleAutoLyrics,
+    ToggleClockDate,
+    ToggleDownloadsPill,
     ToggleAutoPeek,
     ToggleAutoStart,
     ToggleHudOsd,
@@ -138,6 +142,7 @@ pub enum Action {
     TourSkip,
     TourFinish,
     DismissUpdateBanner,
+    SnoozeUpdateBanner,
     ImportJson,
     ExportJson,
     Quit,
@@ -227,6 +232,7 @@ pub struct ToastState {
 pub struct UpdateBannerState {
     pub version: String,
     pub current_version: String,
+    pub notes: String,
     pub downloading: Option<u8>,
     pub can_install: bool,
 }
@@ -307,6 +313,10 @@ pub struct IslandViewModel {
     pub album_rgba: Option<(u32, u32, Vec<u8>)>,
     pub eq_phase: f32,
     pub lyrics: Vec<LyricLine>,
+    pub lyric_candidates: Vec<LyricCandidate>,
+    pub lyric_candidate_idx: usize,
+    pub lyric_translations: Vec<String>,
+    pub lyric_translating: bool,
     pub lyrics_loading: bool,
     pub lyric_offset: f64,
     pub lyric_active_idx: Option<usize>,
@@ -348,6 +358,12 @@ impl IslandViewModel {
         let focus_sec = config.focus_minutes.clamp(1, 180) * 60;
         let focus_str = config.focus_minutes.to_string();
         let cur_y = if config.notch_mode { 0.0 } else { 4.0 };
+        let initial_clock = format_idle_clock_label(
+            crate::win_system::local_time(),
+            config.clock_show_date,
+            config.is_en(),
+        );
+        let init_idle_w = if config.clock_show_date { IDLE_DATE_W } else { IDLE_W };
         Self {
             config,
             active_tab: Tab::Music,
@@ -357,7 +373,7 @@ impl IslandViewModel {
             pressed_capsule: false,
             hover_pos: None,
             scroll_y: 0.0,
-            cur_w: IDLE_W,
+            cur_w: init_idle_w,
             cur_h: IDLE_H,
             cur_r: 17.0,
             cur_y,
@@ -372,7 +388,7 @@ impl IslandViewModel {
             hud: None,
             agent_activity: None,
             notice: None,
-            clock_text: crate::win_system::local_time().hhmm(),
+            clock_text: initial_clock,
             memory: MemoryMetrics::default(),
             sys: SystemStats::default(),
             ping_host: "1.1.1.1",
@@ -398,6 +414,10 @@ impl IslandViewModel {
             album_rgba: None,
             eq_phase: 0.0,
             lyrics: Vec::new(),
+            lyric_candidates: Vec::new(),
+            lyric_candidate_idx: 0,
+            lyric_translations: Vec::new(),
+            lyric_translating: false,
             lyrics_loading: false,
             lyric_offset: 0.0,
             lyric_active_idx: None,
@@ -447,7 +467,7 @@ impl IslandViewModel {
         self.hud.is_some()
             || self.voice_is_active()
             || self.agent_activity.is_some()
-            || !self.downloads.is_empty()
+            || (self.config.show_downloads_pill && !self.downloads.is_empty())
             || (self.media.available && (self.media.playing || !self.media.title.is_empty()))
             || self.timer_running
             || self.pairing_key.is_some()
@@ -459,7 +479,9 @@ impl IslandViewModel {
     pub fn expanded_size(&self) -> (f32, f32, f32) {
         match self.active_tab {
             Tab::Music => {
-                if !self.lyrics.is_empty() {
+                if !self.lyrics.is_empty() && self.config.lyrics_translate {
+                    (418.0, 234.0, 42.0)
+                } else if !self.lyrics.is_empty() {
                     (408.0, 214.0, 42.0)
                 } else {
                     (408.0, 198.0, 42.0)
@@ -470,7 +492,7 @@ impl IslandViewModel {
             Tab::Capture => (442.0, 198.0, 42.0),
             Tab::Controls => (496.0, 260.0, 38.0),
             Tab::Transfer => (498.0, 266.0, 36.0),
-            Tab::Settings => (536.0, 496.0, 36.0),
+            Tab::Settings => (536.0, 566.0, 36.0),
         }
     }
 
@@ -486,10 +508,19 @@ impl IslandViewModel {
                 (444.0, 146.0, 34.0)
             }
         } else if self.update_banner.is_some() {
-            (428.0, 110.0, 32.0)
+            (444.0, 128.0, 32.0)
         } else {
             (TOAST_W, TOAST_H, 26.0)
         }
+    }
+
+    pub fn current_lyric_translation(&self) -> Option<&str> {
+        if !self.config.lyrics_translate {
+            return None;
+        }
+        let (idx, _, _) = self.current_lyric_info()?;
+        let tr = self.lyric_translations.get(idx)?.trim();
+        if tr.is_empty() { None } else { Some(tr) }
     }
 
     pub fn is_mini_compact(&self) -> bool {
@@ -519,7 +550,7 @@ impl IslandViewModel {
         } else if self.voice_is_active() {
             (236.0, 36.0)
         } else if self.is_mini_compact() {
-            if self.agent_activity.is_some() || !self.downloads.is_empty() {
+            if self.agent_activity.is_some() || (self.config.show_downloads_pill && !self.downloads.is_empty()) {
                 (82.0, MINI_ACTIVE_H)
             } else if self.media.available && (self.media.playing || !self.media.title.is_empty()) {
                 (MINI_ACTIVE_W, MINI_ACTIVE_H)
@@ -534,14 +565,19 @@ impl IslandViewModel {
                 (MINI_IDLE_W, MINI_IDLE_H)
             }
         } else if self.agent_activity.is_none()
-            && self.downloads.is_empty()
+            && !(self.config.show_downloads_pill && !self.downloads.is_empty())
             && self.media.available
             && self.media.playing
             && !self.lyrics.is_empty()
         {
-            (self.lyric_pill_w.clamp(220.0, LYRIC_PILL_MAX_W), LYRIC_PILL_H)
+            let lh = if self.current_lyric_translation().is_some() {
+                LYRIC_PILL_TR_H
+            } else {
+                LYRIC_PILL_H
+            };
+            (self.lyric_pill_w.clamp(220.0, LYRIC_PILL_MAX_W), lh)
         } else if self.agent_activity.is_some()
-            || !self.downloads.is_empty()
+            || (self.config.show_downloads_pill && !self.downloads.is_empty())
             || (self.media.available && (self.media.playing || !self.media.title.is_empty()))
             || self.timer_running
             || self.pairing_key.is_some()
@@ -551,6 +587,8 @@ impl IslandViewModel {
             (ACTIVE_W, ACTIVE_H)
         } else if self.config.show_sys_pill {
             (218.0, 34.0)
+        } else if self.config.clock_show_date {
+            (IDLE_DATE_W, IDLE_H)
         } else {
             (IDLE_W, IDLE_H)
         }
@@ -587,8 +625,8 @@ impl IslandViewModel {
         if self.lyrics.is_empty() {
             return None;
         }
-        let t = self.media.position + self.lyric_offset;
-        let t_switch = t + 0.18;
+        let t = self.media.position + self.config.lyric_global_offset + self.lyric_offset;
+        let t_switch = t + 0.12;
         let mut idx = None;
         for (i, line) in self.lyrics.iter().enumerate() {
             if line.seconds <= t_switch {
@@ -614,9 +652,9 @@ impl IslandViewModel {
         if self.lyrics.is_empty() {
             return None;
         }
-        let t = self.media.position + self.lyric_offset;
+        let t = self.media.position + self.config.lyric_global_offset + self.lyric_offset;
         let first_t = self.lyrics[0].seconds;
-        if t < first_t && first_t >= 1.0 {
+        if t + 0.12 < first_t && first_t >= 1.0 {
             let rem = (first_t - t).max(0.0) as f32;
             let prog = (t / first_t.max(0.5)).clamp(0.0, 1.0) as f32;
             return Some((prog, rem));
@@ -701,17 +739,19 @@ pub const MINI_IDLE_H: f32 = 11.0;
 pub const MINI_ACTIVE_W: f32 = 78.0;
 pub const MINI_ACTIVE_H: f32 = 12.0;
 pub const IDLE_W: f32 = 114.0;
+pub const IDLE_DATE_W: f32 = 166.0;
 pub const IDLE_H: f32 = 34.0;
 pub const HUD_W: f32 = 268.0;
 pub const HUD_H: f32 = 36.0;
 pub const ACTIVE_W: f32 = 286.0;
 pub const LYRIC_PILL_MAX_W: f32 = 368.0;
 pub const LYRIC_PILL_H: f32 = 36.0;
+pub const LYRIC_PILL_TR_H: f32 = 46.0;
 pub const ACTIVE_H: f32 = 36.0;
 pub const TOAST_W: f32 = 388.0;
 pub const TOAST_H: f32 = 80.0;
-pub const EXPANDED_W: f32 = 532.0;
-pub const EXPANDED_H: f32 = 458.0;
+pub const EXPANDED_W: f32 = 536.0;
+pub const EXPANDED_H: f32 = 570.0;
 pub const SHADOW_PAD_X: f32 = 28.0;
 pub const SHADOW_PAD_BOTTOM: f32 = 34.0;
 pub const FIXED_CANVAS_W: f32 = EXPANDED_W + SHADOW_PAD_X * 2.0 + 40.0;
@@ -884,7 +924,7 @@ impl IslandRenderer {
             ),
             CanvasMode::LyricsStrip => (
                 (LYRIC_PILL_MAX_W + SHADOW_PAD_X * 2.0 + 16.0).ceil(),
-                (LYRIC_PILL_H + top_pad + SHADOW_PAD_BOTTOM + 4.0).ceil(),
+                (LYRIC_PILL_TR_H.max(vm.cur_h) + top_pad + SHADOW_PAD_BOTTOM + 4.0).ceil(),
             ),
             CanvasMode::Compact => {
                 if vm.is_mini_compact() {
@@ -926,7 +966,7 @@ impl IslandRenderer {
         let (exp_w, exp_h, _) = vm.expanded_size();
         let (cmp_w, cmp_h) = vm.compact_base_size();
         let base_h = cmp_h.max(IDLE_H);
-        let morph = if !vm.expanded && (ch - cmp_h).abs() <= 4.5 && ch <= LYRIC_PILL_H + 6.0 {
+        let morph = if !vm.expanded && (ch - cmp_h).abs() <= 4.5 && ch <= LYRIC_PILL_TR_H + 6.0 {
             0.0
         } else {
             ((ch - base_h) / (exp_h - base_h).max(1.0)).clamp(0.0, 1.0)
@@ -1642,7 +1682,8 @@ impl IslandRenderer {
                     self.fill_circle(pm, s, x + w - 16.0, cy, 3.4, C_BLUE);
                 }
             }
-        } else if let Some(dl) = vm.downloads.first() {
+        } else if vm.config.show_downloads_pill && !vm.downloads.is_empty() {
+            let dl = &vm.downloads[0];
             let clean_name = dl
                 .name
                 .trim_end_matches(".crdownload")
@@ -1728,13 +1769,22 @@ impl IslandRenderer {
                                 Align::Center,
                             );
                         }
-                    } else if let Some((_, lyric_txt, prog)) = vm.current_lyric_info() {
+                    } else if let Some((l_idx, lyric_txt, prog)) = vm.current_lyric_info() {
                         let scroll = vm.lyric_scroll;
                         let settle = (1.0 - scroll.abs()).clamp(0.0, 1.0);
+                        let tr_line = if vm.config.lyrics_translate {
+                            vm.lyric_translations
+                                .get(l_idx)
+                                .map(|s| s.trim())
+                                .filter(|s| !s.is_empty())
+                        } else {
+                            None
+                        };
+                        let main_cy = if tr_line.is_some() { cy - 6.5 } else { cy };
                         if scroll.abs() > 0.01 && !vm.lyric_prev_text.is_empty() && !is_instrumental_lyric(&vm.lyric_prev_text) {
                             let prev_a = ((1.0 - settle) * 165.0).clamp(0.0, 255.0) as u8;
                             if prev_a > 4 {
-                                let prev_y = cy - 15.0 * (1.0 - scroll);
+                                let prev_y = main_cy - 15.0 * (1.0 - scroll);
                                 self.draw_lyric_line_masked(
                                     pm,
                                     s,
@@ -1742,7 +1792,7 @@ impl IslandRenderer {
                                     x + text_inset,
                                     prev_y,
                                     text_w,
-                                    12.8,
+                                    if tr_line.is_some() { 11.8 } else { 12.8 },
                                     FontWeight::LyricSoft,
                                     -0.015,
                                     (255, 255, 255, prev_a),
@@ -1753,7 +1803,7 @@ impl IslandRenderer {
                                 );
                             }
                         }
-                        let in_y = cy + 15.0 * scroll;
+                        let in_y = main_cy + 15.0 * scroll;
                         let bright_a = (165.0 + 90.0 * settle).clamp(0.0, 255.0) as u8;
                         let dim_a = (62.0 + 40.0 * settle).clamp(0.0, 255.0) as u8;
                         self.draw_lyric_sing_line(
@@ -1763,7 +1813,7 @@ impl IslandRenderer {
                             x + text_inset,
                             in_y,
                             text_w,
-                            13.0,
+                            if tr_line.is_some() { 12.0 } else { 13.0 },
                             FontWeight::Bold,
                             -0.015,
                             (255, 255, 255, bright_a),
@@ -1776,6 +1826,27 @@ impl IslandRenderer {
                             clip_y1,
                             fade_y,
                         );
+                        if let Some(tr) = tr_line {
+                            let tr_a = (145.0 * settle).clamp(0.0, 220.0) as u8;
+                            if tr_a > 8 {
+                                self.draw_lyric_line_masked(
+                                    pm,
+                                    s,
+                                    tr,
+                                    x + text_inset,
+                                    cy + 9.2 + 8.0 * scroll,
+                                    text_w,
+                                    10.0,
+                                    FontWeight::Regular,
+                                    -0.005,
+                                    (178, 214, 255, tr_a),
+                                    Align::Center,
+                                    clip_y0,
+                                    clip_y1,
+                                    fade_y,
+                                );
+                            }
+                        }
                     } else {
                         self.draw_text_tracked(
                             pm,
@@ -2304,17 +2375,24 @@ impl IslandRenderer {
         } else {
             format!("Update Tersedia  v{}", upd.version)
         };
-        let sub = if en {
-            format!("Ready to install (current v{})", upd.current_version)
+        let sub = if !upd.notes.trim().is_empty() {
+            upd.notes.trim().to_string()
+        } else if en {
+            format!("Ready to install (v{} -> v{})", upd.current_version, upd.version)
         } else {
-            format!("Versi baru siap dipasang (saat ini v{})", upd.current_version)
+            format!("Siap dipasang (v{} -> v{})", upd.current_version, upd.version)
+        };
+        let ver_sub = if en {
+            format!("v{} -> v{}", upd.current_version, upd.version)
+        } else {
+            format!("Saat ini v{} -> v{}", upd.current_version, upd.version)
         };
         self.draw_text_tracked(
             pm,
             s,
             &title,
             x + 66.0,
-            y + 26.0,
+            y + 23.0,
             w - 86.0,
             13.6,
             FontWeight::Bold,
@@ -2325,20 +2403,33 @@ impl IslandRenderer {
         self.draw_text_tracked(
             pm,
             s,
+            &ver_sub,
+            x + 66.0,
+            y + 41.0,
+            w - 86.0,
+            11.0,
+            FontWeight::Medium,
+            0.0,
+            (130, 192, 255, 230),
+            Align::Left,
+        );
+        self.draw_text_tracked(
+            pm,
+            s,
             &sub,
             x + 66.0,
-            y + 46.0,
+            y + 58.0,
             w - 86.0,
-            11.6,
+            11.2,
             FontWeight::Regular,
             0.0,
             C_SECONDARY,
             Align::Left,
         );
 
-        self.fill_rect(pm, s, x + 20.0, y + 63.0, w - 40.0, 1.0, C_HAIRLINE);
+        self.fill_rect(pm, s, x + 20.0, y + 76.0, w - 40.0, 1.0, C_HAIRLINE);
 
-        let btn_y = y + 72.0;
+        let btn_y = y + 86.0;
         let act_btn = if upd.can_install {
             Action::InstallUpdate
         } else {
@@ -2352,22 +2443,48 @@ impl IslandRenderer {
             "Buka Rilis"
         };
         let upd_w = if en { 112.0 } else { 128.0 };
-        let later_w = if en { 66.0 } else { 68.0 };
+        let snooze_w = if en { 86.0 } else { 88.0 };
+        let skip_w = if en { 56.0 } else { 62.0 };
         let upd_x = x + w - 20.0 - upd_w;
-        let later_x = upd_x - 8.0 - later_w;
+        let snooze_x = upd_x - 8.0 - snooze_w;
+
+        let skip_hov = hit_check(self.local_hover, x + 20.0, btn_y, skip_w, 27.0);
+        if skip_hov {
+            self.fill_rounded(pm, s, x + 20.0, btn_y, skip_w, 27.0, 13.5, C_SURFACE_HOVER);
+        }
+        self.draw_text_tracked(
+            pm,
+            s,
+            if en { "Skip" } else { "Lewati" },
+            x + 20.0,
+            btn_y + 13.5,
+            skip_w,
+            11.4,
+            FontWeight::Medium,
+            0.0,
+            if skip_hov { C_PURE_WHITE } else { C_MUTED },
+            Align::Center,
+        );
+        hits.push(HitTarget {
+            x: x + 20.0,
+            y: btn_y,
+            w: skip_w,
+            h: 27.0,
+            action: Action::DismissUpdateBanner,
+        });
 
         self.draw_pill_btn(
             pm,
             s,
             vm,
-            later_x,
+            snooze_x,
             btn_y,
-            later_w,
+            snooze_w,
             27.0,
-            if en { "Later" } else { "Nanti" },
+            if en { "Later (24h)" } else { "Nanti (24j)" },
             false,
             false,
-            Action::DismissUpdateBanner,
+            Action::SnoozeUpdateBanner,
             hits,
         );
         self.draw_pill_btn(
@@ -2646,8 +2763,8 @@ impl IslandRenderer {
                 let hov = hit_check(self.local_hover, x, cy, w, ch);
                 self.fill_rounded(pm, s, x, cy, w, ch, 14.0, if hov { C_SURFACE_HOVER } else { C_SURFACE });
 
-                let badge_bg = if item.kind == "agent" { (10, 132, 255, 36) } else { (255, 255, 255, 22) };
-                let badge_fg = if item.kind == "agent" { C_BLUE } else { C_PURE_WHITE };
+                let badge_bg = if item.kind == "agent" || item.kind == "update" { (10, 132, 255, 36) } else { (255, 255, 255, 22) };
+                let badge_fg = if item.kind == "agent" || item.kind == "update" { C_BLUE } else { C_PURE_WHITE };
                 self.fill_circle(pm, s, x + 22.0, cy + ch * 0.5, 13.0, badge_bg);
                 self.draw_text_tracked(pm, s, &item.badge, x + 9.0, cy + ch * 0.5, 26.0, 10.0, FontWeight::Bold, 0.0, badge_fg, Align::Center);
 
@@ -2661,10 +2778,12 @@ impl IslandRenderer {
                     self.draw_text_tracked(pm, s, l2, x + 44.0, cy + 50.0, w - 124.0, 11.4, FontWeight::Regular, 0.0, C_SECONDARY, Align::Left);
                 }
 
-                let act_w = 58.0;
+                let act_w = if item.kind == "update" { 66.0 } else { 58.0 };
                 let act_x = x + w - 10.0 - act_w;
                 let act_y = cy + (ch - 24.0) * 0.5;
-                if item.kind == "transfer" {
+                if item.kind == "update" {
+                    self.draw_pill_btn(pm, s, vm, act_x, act_y, act_w, 24.0, "Update", true, false, Action::InstallUpdate, hits);
+                } else if item.kind == "transfer" {
                     self.draw_pill_btn(pm, s, vm, act_x, act_y, act_w, 24.0, if en { "Open" } else { "Buka" }, false, false, Action::SelectTab(Tab::Transfer), hits);
                 } else {
                     self.draw_pill_btn(pm, s, vm, act_x, act_y, act_w, 24.0, if en { "Copy" } else { "Salin" }, false, false, Action::CopyText(item.copy_text.clone()), hits);
@@ -3203,11 +3322,81 @@ impl IslandRenderer {
             "Spotify · YouTube · Browser".into()
         };
 
+        let has_ver_btn = vm.lyric_candidates.len() > 1;
+        let show_tr_btn = !vm.lyrics.is_empty();
+        let right_chips_w = (if show_tr_btn { 34.0 } else { 0.0 }) + (if has_ver_btn { 40.0 } else { 0.0 });
+        let artist_w = (tw - right_chips_w).max(60.0);
+
         self.draw_text_tracked(pm, s, title, tx, art_y + 17.0, tw, 15.0, FontWeight::LyricSoft, -0.015, C_PURE_WHITE, Align::Left);
-        self.draw_text_tracked(pm, s, &artist, tx, art_y + 36.0, tw, 13.0, FontWeight::Regular, -0.008, (255, 255, 255, 142), Align::Left);
+        self.draw_text_tracked(pm, s, &artist, tx, art_y + 36.0, artist_w, 13.0, FontWeight::Regular, -0.008, (255, 255, 255, 142), Align::Left);
 
         if vm.media.available {
-            self.draw_waveform(pm, s, ix + iw - 23.0, art_y + art_sz * 0.5, vm.eq_phase, vm.media.playing, accent);
+            self.draw_waveform(pm, s, ix + iw - 23.0, art_y + 16.0, vm.eq_phase, vm.media.playing, accent);
+        }
+        if show_tr_btn {
+            let mut chip_r = ix + iw;
+            let chip_y = art_y + 29.0;
+            let tr_w = 32.0;
+            chip_r -= tr_w;
+            let tr_lbl = if en { "EN" } else { "ID" };
+            let tr_on = vm.config.lyrics_translate;
+            let tr_hov = hit_check(self.local_hover, chip_r, chip_y, tr_w, 20.0);
+            let tr_bg = if tr_on {
+                C_BLUE
+            } else if tr_hov {
+                C_SURFACE_HOVER
+            } else {
+                C_SURFACE
+            };
+            self.fill_rounded(pm, s, chip_r, chip_y, tr_w, 20.0, 10.0, tr_bg);
+            self.draw_text_tracked(
+                pm,
+                s,
+                tr_lbl,
+                chip_r,
+                chip_y + 10.0,
+                tr_w,
+                9.8,
+                FontWeight::Bold,
+                0.0,
+                if tr_on || tr_hov { C_PURE_WHITE } else { C_SECONDARY },
+                Align::Center,
+            );
+            hits.push(HitTarget {
+                x: chip_r,
+                y: chip_y,
+                w: tr_w,
+                h: 20.0,
+                action: Action::ToggleLyricsTranslate,
+            });
+
+            if has_ver_btn {
+                let vw = 36.0;
+                chip_r -= vw + 4.0;
+                let v_lbl = format!("{}/{}", vm.lyric_candidate_idx + 1, vm.lyric_candidates.len());
+                let v_hov = hit_check(self.local_hover, chip_r, chip_y, vw, 20.0);
+                self.fill_rounded(pm, s, chip_r, chip_y, vw, 20.0, 10.0, if v_hov { C_SURFACE_HOVER } else { C_SURFACE });
+                self.draw_text_tracked(
+                    pm,
+                    s,
+                    &v_lbl,
+                    chip_r,
+                    chip_y + 10.0,
+                    vw,
+                    9.8,
+                    FontWeight::Medium,
+                    0.0,
+                    if v_hov { C_PURE_WHITE } else { C_SECONDARY },
+                    Align::Center,
+                );
+                hits.push(HitTarget {
+                    x: chip_r,
+                    y: chip_y,
+                    w: vw,
+                    h: 20.0,
+                    action: Action::CycleLyricCandidate,
+                });
+            }
         }
 
         if vm.lyrics.is_empty() {
@@ -3296,10 +3485,20 @@ impl IslandRenderer {
                     }
                 }
 
+                let tr_cur = if vm.config.lyrics_translate {
+                    vm.lyric_translations
+                        .get(i)
+                        .map(|s| s.trim())
+                        .filter(|s| !s.is_empty())
+                } else {
+                    None
+                };
+
                 if i >= 1 {
                     let prev_txt = &vm.lyrics[i - 1].text;
                     if !is_instrumental_lyric(prev_txt) {
-                        let prev_y = center_y - row_step + row_step * scroll;
+                        let prev_lift = if tr_cur.is_some() { 4.5 } else { 0.0 };
+                        let prev_y = center_y - row_step - prev_lift + row_step * scroll;
                         let prev_a = (48.0 + 135.0 * scroll.max(0.0)).clamp(0.0, 255.0) as u8;
                         self.draw_lyric_line_masked(
                             pm,
@@ -3320,7 +3519,11 @@ impl IslandRenderer {
                     }
                 }
 
-                let active_y = center_y + row_step * scroll;
+                let active_y = if tr_cur.is_some() {
+                    center_y - 5.5 + row_step * scroll
+                } else {
+                    center_y + row_step * scroll
+                };
                 let sung_a = (155.0 + 100.0 * settle).clamp(0.0, 255.0) as u8;
                 let unsung_a = (66.0 + 38.0 * settle).clamp(0.0, 255.0) as u8;
                 self.draw_lyric_sing_line(
@@ -3330,7 +3533,7 @@ impl IslandRenderer {
                     ix,
                     active_y,
                     iw,
-                    16.5,
+                    if tr_cur.is_some() { 15.2 } else { 16.5 },
                     FontWeight::Bold,
                     -0.015,
                     (255, 255, 255, sung_a),
@@ -3343,11 +3546,33 @@ impl IslandRenderer {
                     stage_bot,
                     fade_y,
                 );
+                if let Some(tr_txt) = tr_cur {
+                    let tr_a = (178.0 * settle).clamp(0.0, 220.0) as u8;
+                    if tr_a > 6 {
+                        self.draw_lyric_line_masked(
+                            pm,
+                            s,
+                            tr_txt,
+                            ix,
+                            active_y + 15.5,
+                            iw,
+                            11.2,
+                            FontWeight::Regular,
+                            -0.004,
+                            (174, 212, 255, tr_a),
+                            Align::Left,
+                            stage_top,
+                            stage_bot,
+                            fade_y,
+                        );
+                    }
+                }
 
                 if i + 1 < vm.lyrics.len() {
                     let next_txt = &vm.lyrics[i + 1].text;
                     if !is_instrumental_lyric(next_txt) {
-                        let next_y = center_y + row_step + row_step * scroll;
+                        let next_gap = if tr_cur.is_some() { row_step + 11.0 } else { row_step };
+                        let next_y = center_y + next_gap + row_step * scroll;
                         let next_a = (50.0 + 52.0 * settle).clamp(0.0, 255.0) as u8;
                         self.draw_lyric_line_masked(
                             pm,
@@ -4068,7 +4293,7 @@ impl IslandRenderer {
             x + 4.0, r1_cy, 240.0, lbl_sz, FontWeight::Medium, -0.01, C_WHITE, Align::Left,
         );
         self.draw_segmented(
-            pm, s, x + w - 172.0, ry + 4.0, 172.0, 30.0,
+            pm, s, x + w - 172.0, ry + 3.0, 172.0, 28.0,
             &[
                 ("Pill", if vm.config.notch_mode { Some(Action::ToggleShape) } else { None }),
                 ("Notch", if !vm.config.notch_mode { Some(Action::ToggleShape) } else { None }),
@@ -4076,17 +4301,17 @@ impl IslandRenderer {
             if vm.config.notch_mode { 1 } else { 0 },
             hits,
         );
-        ry += 42.0;
+        ry += 38.0;
         self.fill_rect(pm, s, x + 4.0, ry - 1.0, w - 8.0, 1.0, C_HAIRLINE);
 
-        let r2_cy = ry + 19.0;
+        let r2_cy = ry + 17.0;
         self.draw_text_tracked(
             pm, s,
             if en { "Language" } else { "Bahasa" },
             x + 4.0, r2_cy, 240.0, lbl_sz, FontWeight::Medium, -0.01, C_WHITE, Align::Left,
         );
         self.draw_segmented(
-            pm, s, x + w - 126.0, ry + 4.0, 126.0, 30.0,
+            pm, s, x + w - 126.0, ry + 3.0, 126.0, 28.0,
             &[
                 ("ID", if en { Some(Action::ToggleLanguage) } else { None }),
                 ("EN", if !en { Some(Action::ToggleLanguage) } else { None }),
@@ -4094,10 +4319,10 @@ impl IslandRenderer {
             if en { 1 } else { 0 },
             hits,
         );
-        ry += 42.0;
+        ry += 38.0;
         self.fill_rect(pm, s, x + 4.0, ry - 1.0, w - 8.0, 1.0, C_HAIRLINE);
 
-        let r3_cy = ry + 19.0;
+        let r3_cy = ry + 17.0;
         self.draw_text_tracked(
             pm, s,
             if en { "Auto-Lyrics" } else { "Lirik Otomatis" },
@@ -4110,60 +4335,90 @@ impl IslandRenderer {
             x + 12.0 + lyr_lbl_w, r3_cy, 80.0, 11.8, FontWeight::Regular, 0.0, C_MUTED, Align::Left,
         );
         self.draw_apple_switch_lg(pm, s, sw_x, r3_cy - 12.0, vm.config.auto_lyrics, Action::ToggleAutoLyrics, hits);
-        ry += 38.0;
+        ry += 34.0;
         self.fill_rect(pm, s, x + 4.0, ry - 1.0, w - 8.0, 1.0, C_HAIRLINE);
 
-        let r_sa_cy = ry + 19.0;
+        let r_tr_cy = ry + 17.0;
+        self.draw_text_tracked(
+            pm, s,
+            if en { "Translate Lyrics" } else { "Terjemahan Lirik" },
+            x + 4.0, r_tr_cy, 330.0, lbl_sz, FontWeight::Medium, -0.01, C_WHITE, Align::Left,
+        );
+        self.draw_apple_switch_lg(pm, s, sw_x, r_tr_cy - 12.0, vm.config.lyrics_translate, Action::ToggleLyricsTranslate, hits);
+        ry += 34.0;
+        self.fill_rect(pm, s, x + 4.0, ry - 1.0, w - 8.0, 1.0, C_HAIRLINE);
+
+        let r_clk_cy = ry + 17.0;
+        self.draw_text_tracked(
+            pm, s,
+            if en { "Show Date in Clock Pill" } else { "Tanggal di Jam Idle" },
+            x + 4.0, r_clk_cy, 330.0, lbl_sz, FontWeight::Medium, -0.01, C_WHITE, Align::Left,
+        );
+        self.draw_apple_switch_lg(pm, s, sw_x, r_clk_cy - 12.0, vm.config.clock_show_date, Action::ToggleClockDate, hits);
+        ry += 34.0;
+        self.fill_rect(pm, s, x + 4.0, ry - 1.0, w - 8.0, 1.0, C_HAIRLINE);
+
+        let r_dl_cy = ry + 17.0;
+        self.draw_text_tracked(
+            pm, s,
+            if en { "Show Downloads in Pill" } else { "Tampilkan Unduhan di Pill" },
+            x + 4.0, r_dl_cy, 330.0, lbl_sz, FontWeight::Medium, -0.01, C_WHITE, Align::Left,
+        );
+        self.draw_apple_switch_lg(pm, s, sw_x, r_dl_cy - 12.0, vm.config.show_downloads_pill, Action::ToggleDownloadsPill, hits);
+        ry += 34.0;
+        self.fill_rect(pm, s, x + 4.0, ry - 1.0, w - 8.0, 1.0, C_HAIRLINE);
+
+        let r_sa_cy = ry + 17.0;
         self.draw_text_tracked(
             pm, s,
             if en { "Compact on Maximized" } else { "Mengecil saat Maximized" },
             x + 4.0, r_sa_cy, 330.0, lbl_sz, FontWeight::Medium, -0.01, C_WHITE, Align::Left,
         );
         self.draw_apple_switch_lg(pm, s, sw_x, r_sa_cy - 12.0, vm.config.auto_peek, Action::ToggleAutoPeek, hits);
-        ry += 38.0;
+        ry += 34.0;
         self.fill_rect(pm, s, x + 4.0, ry - 1.0, w - 8.0, 1.0, C_HAIRLINE);
 
-        let r4_cy = ry + 19.0;
+        let r4_cy = ry + 17.0;
         self.draw_text_tracked(
             pm, s,
             if en { "Hide in Fullscreen" } else { "Sembunyi saat Fullscreen" },
             x + 4.0, r4_cy, 330.0, lbl_sz, FontWeight::Medium, -0.01, C_WHITE, Align::Left,
         );
         self.draw_apple_switch_lg(pm, s, sw_x, r4_cy - 12.0, vm.config.fullscreen_auto_hide, Action::ToggleFullscreenHide, hits);
-        ry += 38.0;
+        ry += 34.0;
         self.fill_rect(pm, s, x + 4.0, ry - 1.0, w - 8.0, 1.0, C_HAIRLINE);
 
-        let r5_cy = ry + 19.0;
+        let r5_cy = ry + 17.0;
         self.draw_text_tracked(
             pm, s,
             if en { "Notifications" } else { "Notifikasi" },
             x + 4.0, r5_cy, 330.0, lbl_sz, FontWeight::Medium, -0.01, C_WHITE, Align::Left,
         );
         self.draw_apple_switch_lg(pm, s, sw_x, r5_cy - 12.0, !vm.config.silent, Action::ToggleSilent, hits);
-        ry += 38.0;
+        ry += 34.0;
         self.fill_rect(pm, s, x + 4.0, ry - 1.0, w - 8.0, 1.0, C_HAIRLINE);
 
-        let r6_as_cy = ry + 19.0;
+        let r6_as_cy = ry + 17.0;
         self.draw_text_tracked(
             pm, s,
             if en { "Start with Windows" } else { "Nyala saat Windows Hidup" },
             x + 4.0, r6_as_cy, 330.0, lbl_sz, FontWeight::Medium, -0.01, C_WHITE, Align::Left,
         );
         self.draw_apple_switch_lg(pm, s, sw_x, r6_as_cy - 12.0, vm.config.auto_start, Action::ToggleAutoStart, hits);
-        ry += 38.0;
+        ry += 34.0;
         self.fill_rect(pm, s, x + 4.0, ry - 1.0, w - 8.0, 1.0, C_HAIRLINE);
 
-        let r7_hud_cy = ry + 19.0;
+        let r7_hud_cy = ry + 17.0;
         self.draw_text_tracked(
             pm, s,
             if en { "Island HUD (Vol · Audio · Charge)" } else { "HUD Island (Suara · Audio · Cas)" },
             x + 4.0, r7_hud_cy, 350.0, lbl_sz, FontWeight::Medium, -0.01, C_WHITE, Align::Left,
         );
         self.draw_apple_switch_lg(pm, s, sw_x, r7_hud_cy - 12.0, vm.config.hud_osd, Action::ToggleHudOsd, hits);
-        ry += 38.0;
+        ry += 34.0;
         self.fill_rect(pm, s, x + 4.0, ry - 1.0, w - 8.0, 1.0, C_HAIRLINE);
 
-        let r8_mon_cy = ry + 19.0;
+        let r8_mon_cy = ry + 17.0;
         self.draw_text_tracked(
             pm, s,
             if en { "Display Monitor" } else { "Layar Tampilan" },
@@ -4174,8 +4429,8 @@ impl IslandRenderer {
             "primary" => if en { "Primary".into() } else { "Utama".into() },
             n => format!("Monitor {n}"),
         };
-        self.draw_pill_btn(pm, s, vm, x + w - 134.0, ry + 5.0, 134.0, 28.0, &mon_lbl, false, false, Action::CycleMonitorMode, hits);
-        ry += 38.0;
+        self.draw_pill_btn(pm, s, vm, x + w - 134.0, ry + 3.0, 134.0, 28.0, &mon_lbl, false, false, Action::CycleMonitorMode, hits);
+        ry += 34.0;
         self.fill_rect(pm, s, x + 4.0, ry - 1.0, w - 8.0, 1.0, C_HAIRLINE);
 
         let r6_cy = ry + 22.0;

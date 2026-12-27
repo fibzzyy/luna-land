@@ -68,20 +68,24 @@ mod imp {
     use crate::agent_bridge::{AgentCommand, drain_queue, mcp_config_snippet};
     use crate::island_ui::{
         ACTIVE_W, Action, AgentActivity, CanvasMode, DownloadView, HitTarget, HudKind,
-        IslandRenderer, IslandViewModel, LYRIC_PILL_H, MINI_ACTIVE_H, MINI_ACTIVE_W, PingStatus,
-        ShelfFileView, ShelfNoteView, Tab, TextFieldId, ToastState, UpdateBannerState,
+        IslandRenderer, IslandViewModel, LYRIC_PILL_TR_H, MINI_ACTIVE_H, MINI_ACTIVE_W,
+        PingStatus, ShelfFileView, ShelfNoteView, Tab, TextFieldId, ToastState, UpdateBannerState,
         UpdateStatus, VoiceUiState, decode_album_cover,
     };
     use crate::shared::{
         Note, Shared, add_local_file, materialize_named_file, persist_library, persist_notes,
         remove_stored_file,
     };
-    use crate::state::{UiConfig, parse_lrc};
+    use crate::state::{
+        LyricSyncStore, UiConfig, format_idle_clock_label, is_active_download_file, now_unix_epoch,
+        parse_lrc,
+    };
     use crate::updater::{
-        UpdateCheckResult, check_latest_release, download_and_install_update,
+        LyricCandidate, UpdateCheckResult, check_latest_release, download_and_install_update,
+        fetch_auto_lyrics_candidates, translate_lrc_lines,
     };
     use crate::win_audio;
-    use crate::win_media::{MediaSnapshot, request_media_poll};
+    use crate::win_media::{MediaClock, MediaSnapshot, request_media_poll, set_media_wakeup};
     use crate::win_system::{
         CpuSampler, MonitorRect, battery_status, capture_fullscreen_png, clipboard_get_text,
         clipboard_set_files, clipboard_set_text, enumerate_monitors, extract_otp,
@@ -115,6 +119,10 @@ mod imp {
     const WM_AGENT_IPC: u32 = WM_APP + 16;
     const WM_OSD_INTERCEPTED: u32 = WM_APP + 17;
     const WM_FOREGROUND_CHANGED: u32 = WM_APP + 18;
+    const WM_MEDIA_CHANGED: u32 = WM_APP + 19;
+    const WM_QUIT_ALL: u32 = WM_APP + 20;
+
+    const LLKHF_INJECTED: u32 = 0x0000_0010;
 
     const HOTKEY_VOICE: i32 = 1;
     const PBT_APMRESUMESUSPEND: u32 = 0x0007;
@@ -134,7 +142,8 @@ mod imp {
     ) -> LRESULT {
         if code == 0 && HOOK_HUD_ENABLED.load(Ordering::Relaxed) {
             let kb = unsafe { &*(lparam as *const KBDLLHOOKSTRUCT) };
-            if matches!(kb.vkCode, 0xAD | 0xAE | 0xAF) {
+            // Ignore synthetic key events (e.g. our own send_vk fallback) to prevent infinite feedback loops.
+            if (kb.flags & LLKHF_INJECTED) == 0 && matches!(kb.vkCode, 0xAD | 0xAE | 0xAF) {
                 let target = HOOK_TARGET_HWND.load(Ordering::Relaxed) as HWND;
                 if !target.is_null() {
                     let msg = wparam as u32;
@@ -186,7 +195,8 @@ mod imp {
 
     enum BgEvent {
         Media(MediaSnapshot),
-        Lyrics(String, Option<String>),
+        Lyrics(String, Vec<LyricCandidate>, f64),
+        LyricTranslations(String, usize, Vec<String>),
         UpdateChecked(Result<UpdateCheckResult, String>),
         AutoUpdateChecked(Result<UpdateCheckResult, String>),
         UpdateProgress(u8),
@@ -233,14 +243,17 @@ mod imp {
         last_trim: Instant,
         keyboard_active: bool,
         last_lyric_track: String,
+        lyric_sync_store: LyricSyncStore,
+        lyric_fetched_duration: f64,
+        auto_update_retry_count: u8,
+        notified_update_version: String,
 
         toast_until: Option<Instant>,
         hud_until: Option<Instant>,
         notice_until: Option<Instant>,
         power_confirm_until: Option<Instant>,
-        media_fetched: Instant,
-        media_base_pos: f64,
-        media_clock_rate: f64,
+        media_clock: MediaClock,
+        media_poll_queued: bool,
         last_thumb_sig: u64,
 
         cpu_sampler: CpuSampler,
@@ -258,7 +271,7 @@ mod imp {
         media_poll_busy: bool,
         poll_tick: u32,
         known_incoming_files: usize,
-        known_incoming_note: Option<String>,
+        known_incoming_note_id: Option<String>,
         prev_dl_sizes: HashMap<String, u64>,
         prev_dl_time: Instant,
         active_dl_names: Vec<String>,
@@ -295,6 +308,30 @@ mod imp {
         }
     }
 
+    pub fn quit_island_from_app() {
+        unsafe {
+            let hwnd = FindWindowW(std::ptr::null(), w!("Luna Land · Island"));
+            if !hwnd.is_null() {
+                PostMessageW(hwnd, WM_QUIT_ALL, 0, 0);
+            } else {
+                std::process::exit(0);
+            }
+        }
+    }
+
+    pub fn wait_for_previous_instance_exit(max_wait_ms: u64) {
+        let deadline = Instant::now() + Duration::from_millis(max_wait_ms);
+        while Instant::now() < deadline {
+            let hwnd = unsafe { FindWindowW(std::ptr::null(), w!("Luna Land · Island")) };
+            if hwnd.is_null() {
+                // Give Windows a brief moment to release the old executable file handle.
+                std::thread::sleep(Duration::from_millis(180));
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(80));
+        }
+    }
+
     pub fn focus_existing_app() -> bool {
         unsafe {
             let hwnd = FindWindowW(std::ptr::null(), w!("Luna Land · Island"));
@@ -307,6 +344,17 @@ mod imp {
     }
 
     pub fn run(app: Shared, open_app_on_start: bool) -> std::io::Result<()> {
+        struct UiOleGuard(bool);
+        impl Drop for UiOleGuard {
+            fn drop(&mut self) {
+                if self.0 {
+                    unsafe { windows::Win32::System::Ole::OleUninitialize() };
+                }
+            }
+        }
+
+        // Initialize STA + OLE before any COM call so DoDragDrop always succeeds on the Island UI thread.
+        let _ole_guard = UiOleGuard(unsafe { windows::Win32::System::Ole::OleInitialize(None).is_ok() });
         unsafe {
             let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         }
@@ -337,6 +385,7 @@ mod imp {
         let vsync_stop = Arc::new(AtomicBool::new(false));
 
         let (bg_tx, bg_rx) = mpsc::channel();
+        let initial_sync_store = LyricSyncStore::load(&app.directory);
         let mut host = Box::new(Host {
             hwnd: std::ptr::null_mut(),
             app,
@@ -369,13 +418,16 @@ mod imp {
             last_trim: Instant::now(),
             keyboard_active: false,
             last_lyric_track: String::new(),
+            lyric_sync_store: initial_sync_store,
+            lyric_fetched_duration: -1.0,
+            auto_update_retry_count: 0,
+            notified_update_version: String::new(),
             toast_until: None,
             hud_until: None,
             notice_until: None,
             power_confirm_until: None,
-            media_fetched: Instant::now(),
-            media_base_pos: 0.0,
-            media_clock_rate: 1.0,
+            media_clock: MediaClock::default(),
+            media_poll_queued: false,
             last_thumb_sig: 0,
             cpu_sampler: CpuSampler::default(),
             prev_charging: None,
@@ -391,7 +443,7 @@ mod imp {
             media_poll_busy: false,
             poll_tick: 0,
             known_incoming_files: 0,
-            known_incoming_note: None,
+            known_incoming_note_id: None,
             prev_dl_sizes: HashMap::new(),
             prev_dl_time: Instant::now(),
             active_dl_names: Vec::new(),
@@ -485,6 +537,7 @@ mod imp {
 
             let h = &mut *host_ptr;
             HOOK_TARGET_HWND.store(hwnd as usize, Ordering::Relaxed);
+            set_media_wakeup(hwnd as usize, WM_MEDIA_CHANGED);
             HOOK_HUD_ENABLED.store(h.vm.config.hud_osd, Ordering::Relaxed);
             h.kbd_hook = SetWindowsHookExW(WH_KEYBOARD_LL, Some(low_level_kbd_proc), hinst, 0);
             h.osd_show_hook = SetWinEventHook(
@@ -547,6 +600,7 @@ mod imp {
 
             let mut reclaimed = Box::from_raw(host_ptr);
             HOOK_TARGET_HWND.store(0, Ordering::Relaxed);
+            set_media_wakeup(0, 0);
             if !reclaimed.kbd_hook.is_null() {
                 let _ = UnhookWindowsHookEx(reclaimed.kbd_hook);
             }
@@ -566,6 +620,7 @@ mod imp {
                 let _ = UnregisterHotKey(reclaimed.hwnd, HOTKEY_VOICE);
             }
             reclaimed.voice_recorder = None;
+            crate::shared::stop_phone_server(&reclaimed.app);
             reclaimed.vsync_stop.store(true, Ordering::Release);
             reclaimed.ensure_anim_timer(false);
             reclaimed.vsync_ctrl.1.notify_all();
@@ -876,6 +931,112 @@ mod imp {
             self.paint();
         }
 
+        fn spawn_lyric_fetch(&mut self, track_key: String, title: String, artist: String, album: String, duration: f64) {
+            let fetch_dur = if duration >= 15.0 { duration } else { 0.0 };
+            self.lyric_fetched_duration = fetch_dur;
+            self.vm.lyrics_loading = true;
+            let tx = self.bg_tx.clone();
+            let hwnd_raw = self.hwnd as usize;
+            std::thread::spawn(move || {
+                let cands = fetch_auto_lyrics_candidates(&title, &artist, &album, fetch_dur);
+                let _ = tx.send(BgEvent::Lyrics(track_key, cands, fetch_dur));
+                unsafe { PostMessageW(hwnd_raw as HWND, WM_BG_EVENT, 0, 0) };
+            });
+        }
+
+        fn spawn_lyric_translation(&mut self) {
+            if !self.vm.config.lyrics_translate || self.vm.lyrics.is_empty() {
+                self.vm.lyric_translations.clear();
+                self.vm.lyric_translating = false;
+                return;
+            }
+            let track_key = self.last_lyric_track.clone();
+            let cand_idx = self.vm.lyric_candidate_idx;
+            let lines: Vec<String> = self.vm.lyrics.iter().map(|l| l.text.clone()).collect();
+            let target_lang = if self.vm.config.is_en() { "en" } else { "id" }.to_string();
+            let cache_dir = self.app.directory.clone();
+            let cache_key = format!("{track_key}::v{cand_idx}::{}", lines.len());
+            self.vm.lyric_translating = true;
+            let tx = self.bg_tx.clone();
+            let hwnd_raw = self.hwnd as usize;
+            std::thread::spawn(move || {
+                let trs = translate_lrc_lines(&lines, &target_lang, Some(&cache_dir), &cache_key);
+                let _ = tx.send(BgEvent::LyricTranslations(track_key, cand_idx, trs));
+                unsafe { PostMessageW(hwnd_raw as HWND, WM_BG_EVENT, 0, 0) };
+            });
+        }
+
+        fn apply_lyric_candidate(&mut self, idx: usize, persist: bool) {
+            if self.vm.lyric_candidates.is_empty() {
+                return;
+            }
+            let safe_idx = idx.min(self.vm.lyric_candidates.len() - 1);
+            self.vm.lyric_candidate_idx = safe_idx;
+            let raw = self.vm.lyric_candidates[safe_idx].lrc.clone();
+            self.vm.lyrics = parse_lrc(&raw);
+            self.vm.lyric_translations.clear();
+            self.vm.lyric_active_idx = None;
+            self.vm.lyric_prev_idx = None;
+            self.vm.lyric_scroll = 0.0;
+            self.vm.lyric_scroll_vel = 0.0;
+            if persist && !self.vm.media.title.trim().is_empty() {
+                self.lyric_sync_store.set(
+                    &self.vm.media.title,
+                    &self.vm.media.artist,
+                    self.vm.lyric_offset,
+                    safe_idx,
+                );
+                let _ = self.lyric_sync_store.save(&self.app.directory);
+            }
+            self.sync_lyric_pill_width();
+            if self.vm.config.lyrics_translate && !self.vm.lyrics.is_empty() {
+                self.spawn_lyric_translation();
+            }
+            self.renderer.invalidate_compact();
+            self.renderer.invalidate_expanded();
+            if !self.vm.lyrics.is_empty() {
+                self.last_anim = Instant::now();
+                self.ensure_anim_timer(true);
+            }
+        }
+
+        fn push_update_notification(&mut self, info: &UpdateCheckResult) {
+            if self.notified_update_version == info.latest_version {
+                return;
+            }
+            self.notified_update_version = info.latest_version.clone();
+            // Remove older update cards so there is at most one active update reminder in Notifications
+            self.vm.notifications.retain(|n| n.kind != "update");
+            let en = self.vm.config.is_en();
+            let sender = if en {
+                format!("Update v{} Available", info.latest_version)
+            } else {
+                format!("Update v{} Tersedia", info.latest_version)
+            };
+            let body = if !info.notes.trim().is_empty() {
+                info.notes.trim().to_string()
+            } else if en {
+                format!("Click Update to upgrade from v{}.", info.current_version)
+            } else {
+                format!("Klik Update untuk upgrade dari v{}.", info.current_version)
+            };
+            self.push_notification("UP", &sender, &body, "update");
+        }
+
+        fn refresh_clock_label(&mut self) -> bool {
+            let next = format_idle_clock_label(
+                local_time(),
+                self.vm.config.clock_show_date,
+                self.vm.config.is_en(),
+            );
+            if next != self.vm.clock_text {
+                self.vm.clock_text = next;
+                self.renderer.invalidate_compact();
+                return true;
+            }
+            false
+        }
+
         fn start_auto_update_check(&self) {
             let repo = self.vm.config.update_repo.clone();
             let tx = self.bg_tx.clone();
@@ -939,6 +1100,24 @@ mod imp {
             });
         }
 
+        fn open_tab(&mut self, tab: Tab, pin: bool) {
+            if self.vm.expanded {
+                if self.vm.active_tab != tab {
+                    self.handle_action(Action::SelectTab(tab));
+                } else {
+                    self.renderer.invalidate_expanded();
+                    self.paint_frame();
+                }
+            } else {
+                self.vm.active_tab = tab;
+                self.vm.scroll_y = 0.0;
+                self.set_expanded(true);
+            }
+            if pin {
+                self.vm.pinned = true;
+            }
+        }
+
         fn toggle_voice_type(&mut self) {
             let en = self.vm.config.is_en();
             if matches!(
@@ -983,10 +1162,8 @@ mod imp {
                 self.hidden_for_fullscreen = false;
                 unsafe { ShowWindow(self.hwnd, SW_SHOWNOACTIVATE) };
                 self.ensure_topmost();
-                self.vm.active_tab = Tab::Controls;
                 self.vm.control_sub = 2;
-                self.set_expanded(true);
-                self.vm.pinned = true;
+                self.open_tab(Tab::Controls, true);
                 self.show_notice(if en {
                     "Click Install Local AI (~86 MB) once to enable offline Voice Type."
                 } else {
@@ -1090,9 +1267,7 @@ mod imp {
                             if let Ok(entry) = add_local_file(&self.app, p, auto_share) {
                                 self.sync_library_from_shared(false);
                                 if open_transfer {
-                                    self.vm.active_tab = Tab::Transfer;
-                                    self.set_expanded(true);
-                                    self.vm.pinned = true;
+                                    self.open_tab(Tab::Transfer, true);
                                 }
                                 let body = message.unwrap_or_else(|| {
                                     if en {
@@ -1113,6 +1288,7 @@ mod imp {
                                     lib.notes.remove(0);
                                 }
                                 lib.notes.push(Note::new(false, text.clone()));
+                                let _ = persist_notes(&self.app.directory, &lib.notes);
                             }
                             self.sync_library_from_shared(false);
                             let sender = title.as_deref().unwrap_or("AI Agent");
@@ -1175,6 +1351,8 @@ mod imp {
             let mut cfg_changed = false;
             let mut peek_changed = false;
             let mut lyrics_toggled_on = false;
+            let mut translate_toggled_on = false;
+            let mut clock_or_dl_changed = false;
             {
                 let shared_cfg = self.app.config.lock().unwrap();
                 if shared_cfg.language != self.vm.config.language
@@ -1187,11 +1365,19 @@ mod imp {
                     || shared_cfg.silent != self.vm.config.silent
                     || shared_cfg.auto_break != self.vm.config.auto_break
                     || shared_cfg.auto_lyrics != self.vm.config.auto_lyrics
+                    || shared_cfg.lyrics_translate != self.vm.config.lyrics_translate
+                    || shared_cfg.clock_show_date != self.vm.config.clock_show_date
+                    || shared_cfg.show_downloads_pill != self.vm.config.show_downloads_pill
                     || shared_cfg.focus_minutes != self.vm.config.focus_minutes
                     || shared_cfg.monitor_mode != self.vm.config.monitor_mode
                 {
                     let focus_changed = shared_cfg.focus_minutes != self.vm.config.focus_minutes;
                     let lyrics_changed = shared_cfg.auto_lyrics != self.vm.config.auto_lyrics;
+                    let tr_changed = shared_cfg.lyrics_translate != self.vm.config.lyrics_translate
+                        || shared_cfg.language != self.vm.config.language;
+                    clock_or_dl_changed = shared_cfg.clock_show_date != self.vm.config.clock_show_date
+                        || shared_cfg.show_downloads_pill != self.vm.config.show_downloads_pill
+                        || shared_cfg.language != self.vm.config.language;
                     let monitor_changed = shared_cfg.monitor_mode != self.vm.config.monitor_mode;
                     peek_changed = shared_cfg.auto_peek != self.vm.config.auto_peek
                         || shared_cfg.notch_mode != self.vm.config.notch_mode
@@ -1207,11 +1393,29 @@ mod imp {
                             lyrics_toggled_on = true;
                         } else {
                             self.vm.lyrics.clear();
+                            self.vm.lyric_candidates.clear();
+                            self.vm.lyric_translations.clear();
                             self.vm.lyrics_loading = false;
+                        }
+                    }
+                    if tr_changed {
+                        if self.vm.config.lyrics_translate && !self.vm.lyrics.is_empty() {
+                            translate_toggled_on = true;
+                        } else {
+                            self.vm.lyric_translations.clear();
+                            self.vm.lyric_translating = false;
                         }
                     }
                     cfg_changed = true;
                 }
+            }
+            if clock_or_dl_changed {
+                self.refresh_clock_label();
+                self.renderer.invalidate_compact();
+                self.ensure_anim_timer(true);
+            }
+            if translate_toggled_on {
+                self.spawn_lyric_translation();
             }
             if lyrics_toggled_on {
                 self.spawn_media_poll();
@@ -1265,14 +1469,14 @@ mod imp {
                 })
                 .collect();
 
-            let mut newest_phone_note: Option<String> = None;
+            let mut newest_phone_note: Option<(String, String)> = None;
             let notes: Vec<ShelfNoteView> = lib
                 .notes
                 .iter()
                 .rev()
                 .map(|n| {
                     if n.incoming && newest_phone_note.is_none() {
-                        newest_phone_note = Some(n.text.clone());
+                        newest_phone_note = Some((n.id.to_string(), n.text.clone()));
                     }
                     ShelfNoteView {
                         id: n.id.to_string(),
@@ -1291,22 +1495,23 @@ mod imp {
                 self.ensure_anim_timer(true);
             }
 
+            let newest_note_id = newest_phone_note.as_ref().map(|(id, _)| id.clone());
             if notify {
                 if incoming_count > self.known_incoming_files {
                     if let Some(name) = latest_incoming_name {
                         let sender = if self.vm.config.is_en() { "File from Phone" } else { "File dari HP" };
-                        self.show_toast("H", sender, &name);
+                        self.show_toast("HP", sender, &name);
                     }
                 }
-                if newest_phone_note.is_some() && newest_phone_note != self.known_incoming_note {
-                    if let Some(msg) = &newest_phone_note {
+                if let Some((ref nid, ref msg)) = newest_phone_note {
+                    if self.known_incoming_note_id.as_deref() != Some(nid.as_str()) {
                         let sender = if self.vm.config.is_en() { "Message from Phone" } else { "Pesan dari HP" };
-                        self.show_toast("H", sender, msg);
+                        self.show_toast("HP", sender, msg);
                     }
                 }
             }
             self.known_incoming_files = incoming_count;
-            self.known_incoming_note = newest_phone_note;
+            self.known_incoming_note_id = newest_note_id;
             if changed {
                 self.paint();
             }
@@ -1345,6 +1550,7 @@ mod imp {
 
         fn spawn_media_poll(&mut self) {
             if self.media_poll_busy {
+                self.media_poll_queued = true;
                 return;
             }
             let tx = self.bg_tx.clone();
@@ -1356,7 +1562,45 @@ mod imp {
             });
             if queued {
                 self.media_poll_busy = true;
+                self.media_poll_queued = false;
             }
+        }
+
+        fn maybe_write_debug_lyric_state(&self) {
+            let Ok(path) = std::env::var("LUNA_DEBUG_LYRIC_STATE") else {
+                return;
+            };
+            if path.trim().is_empty() {
+                return;
+            }
+            let active = self.vm.current_lyric_info();
+            let source = self
+                .vm
+                .lyric_candidates
+                .get(self.vm.lyric_candidate_idx)
+                .map(|c| c.source.as_str())
+                .unwrap_or("none");
+            let payload = serde_json::json!({
+                "app": self.vm.media.app,
+                "title": self.vm.media.title,
+                "artist": self.vm.media.artist,
+                "album": self.vm.media.album,
+                "playing": self.vm.media.playing,
+                "raw_position": self.vm.media.raw_position,
+                "playhead_position": self.vm.media.position,
+                "duration": self.vm.media.duration,
+                "has_timeline": self.vm.media.has_timeline,
+                "global_offset": self.vm.config.lyric_global_offset,
+                "song_offset": self.vm.lyric_offset,
+                "candidate_idx": self.vm.lyric_candidate_idx,
+                "candidate_count": self.vm.lyric_candidates.len(),
+                "source": source,
+                "line_count": self.vm.lyrics.len(),
+                "active_idx": active.map(|(i, _, _)| i),
+                "active_line": active.map(|(_, txt, _)| txt),
+                "active_translation": self.vm.current_lyric_translation(),
+            });
+            let _ = std::fs::write(path, payload.to_string());
         }
 
         fn handle_bg_events(&mut self) {
@@ -1374,6 +1618,7 @@ mod imp {
                             && snap.playing
                             && self.vm.media.title == snap.title
                             && self.vm.media.artist == snap.artist;
+                        let now_m = Instant::now();
                         if snap.available {
                             if snap.thumb_sig != self.last_thumb_sig {
                                 self.last_thumb_sig = snap.thumb_sig;
@@ -1383,100 +1628,74 @@ mod imp {
                                     .as_deref()
                                     .and_then(decode_album_cover);
                             }
-                            if same_playing_track {
-                                let now_m = Instant::now();
-                                let handoff = now_m.duration_since(snap.sampled_at).as_secs_f64();
-                                let snap_now = (snap.position + handoff * snap.playback_rate).max(0.0);
-                                let snap_now = if snap.duration > 0.0 {
-                                    snap_now.min(snap.duration)
-                                } else {
-                                    snap_now
-                                };
-                                let extrap = self.media_base_pos
-                                    + now_m.duration_since(self.media_fetched).as_secs_f64() * self.media_clock_rate;
-                                let drift = snap_now - extrap;
-                                if drift.abs() > 0.65 {
-                                    self.media_base_pos = snap_now;
-                                    self.media_fetched = now_m;
-                                    self.media_clock_rate = snap.playback_rate;
-                                    hard_seeked = true;
-                                } else {
-                                    let clamped = if snap.duration.is_finite() && snap.duration > 0.0 {
-                                        extrap.clamp(0.0, snap.duration)
-                                    } else {
-                                        extrap.max(0.0)
-                                    };
-                                    self.media_base_pos = clamped;
-                                    self.media_fetched = now_m;
-                                    let safe_rate = if snap.playback_rate.is_finite() && snap.playback_rate > 0.05 {
-                                        snap.playback_rate
-                                    } else {
-                                        1.0
-                                    };
-                                    self.media_clock_rate = if drift.abs() > 0.03 {
-                                        (safe_rate + drift * 0.45)
-                                            .clamp(safe_rate * 0.88, safe_rate * 1.14)
-                                    } else {
-                                        safe_rate
-                                    };
-                                }
-                            } else {
-                                let now_m = Instant::now();
-                                let handoff = if snap.playing {
-                                    now_m.duration_since(snap.sampled_at).as_secs_f64() * snap.playback_rate
-                                } else {
-                                    0.0
-                                };
-                                let pos_now = (snap.position + handoff).max(0.0);
-                                self.media_base_pos = if snap.duration > 0.0 {
-                                    pos_now.min(snap.duration)
-                                } else {
-                                    pos_now
-                                };
-                                self.media_fetched = now_m;
-                                self.media_clock_rate = snap.playback_rate;
-                            }
 
                             let track_key = format!("{}::{}", snap.title.trim(), snap.artist.trim());
                             track_changed = !snap.title.trim().is_empty() && track_key != self.last_lyric_track;
+                            let prev_dur = self.vm.media.duration;
+                            hard_seeked = self.media_clock.apply(&snap, track_changed, now_m);
+
                             if self.vm.config.auto_lyrics && track_changed {
                                 self.last_lyric_track = track_key.clone();
                                 self.vm.lyrics.clear();
+                                self.vm.lyric_candidates.clear();
+                                self.vm.lyric_candidate_idx = 0;
+                                self.vm.lyric_translations.clear();
+                                self.vm.lyric_translating = false;
                                 self.vm.lyric_active_idx = None;
                                 self.vm.lyric_prev_idx = None;
                                 self.vm.lyric_prev_text.clear();
                                 self.vm.lyric_scroll = 0.0;
                                 self.vm.lyric_scroll_vel = 0.0;
                                 self.vm.lyric_anim = 1.0;
-                                self.vm.lyric_offset = 0.0;
-                                self.vm.lyrics_loading = true;
-                                let t_q = snap.title.clone();
-                                let a_q = snap.artist.clone();
-                                let dur = snap.duration;
-                                let tx = self.bg_tx.clone();
-                                let hwnd_raw = self.hwnd as usize;
-                                std::thread::spawn(move || {
-                                    let res = crate::updater::fetch_auto_lyrics(&t_q, &a_q, dur);
-                                    let _ = tx.send(BgEvent::Lyrics(track_key, res));
-                                    unsafe { PostMessageW(hwnd_raw as HWND, WM_BG_EVENT, 0, 0) };
-                                });
+                                self.vm.lyric_offset = self
+                                    .lyric_sync_store
+                                    .get(&snap.title, &snap.artist)
+                                    .map(|p| p.offset)
+                                    .unwrap_or(0.0);
+                                // Guard against Spotify sending the previous track's duration right before TimelinePropertiesChanged
+                                let initial_dur = if prev_dur >= 15.0
+                                    && (snap.duration - prev_dur).abs() < 0.05
+                                    && self.media_clock.base_pos < 0.05
+                                {
+                                    0.0
+                                } else {
+                                    snap.duration
+                                };
+                                self.spawn_lyric_fetch(
+                                    track_key,
+                                    snap.title.clone(),
+                                    snap.artist.clone(),
+                                    snap.album.clone(),
+                                    initial_dur,
+                                );
+                            } else if self.vm.config.auto_lyrics
+                                && !track_changed
+                                && snap.duration >= 15.0
+                                && (snap.duration - self.lyric_fetched_duration).abs() >= 3.0
+                                && !snap.title.trim().is_empty()
+                            {
+                                // Re-fetch immediately once the real track duration arrives/changes from SMTC
+                                // so Spotify's track-change race never locks lyrics to the wrong duration/version.
+                                self.spawn_lyric_fetch(
+                                    track_key,
+                                    snap.title.clone(),
+                                    snap.artist.clone(),
+                                    snap.album.clone(),
+                                    snap.duration,
+                                );
                             }
                         } else {
+                            self.media_clock.reset(now_m);
                             self.last_thumb_sig = 0;
                             self.vm.album_rgba = None;
                             self.vm.lyrics_loading = false;
                         }
                         let mut snap_synced = snap;
-                        if snap_synced.available && snap_synced.playing {
-                            let live_pos = self.media_base_pos
-                                + self.media_fetched.elapsed().as_secs_f64() * self.media_clock_rate;
-                            snap_synced.position = if snap_synced.duration > 0.0 {
-                                live_pos.min(snap_synced.duration)
-                            } else {
-                                live_pos
-                            };
+                        if snap_synced.available {
+                            snap_synced.position = self.media_clock.position(now_m, snap_synced.duration);
                         }
                         self.vm.media = snap_synced;
+                        self.maybe_write_debug_lyric_state();
                         let active_changed = self.vm.has_compact_activity() != was_active;
                         if active_changed || self.vm.media.playing {
                             self.ensure_anim_timer(true);
@@ -1484,24 +1703,41 @@ mod imp {
                         if !same_playing_track || thumb_changed || track_changed || hard_seeked || active_changed {
                             self.paint();
                         }
+                        if self.media_poll_queued {
+                            self.spawn_media_poll();
+                        }
                     }
-                    BgEvent::Lyrics(track_key, maybe_lrc) => {
-                        if track_key == self.last_lyric_track {
+                    BgEvent::Lyrics(track_key, cands, fetched_dur) => {
+                        if track_key == self.last_lyric_track
+                            && (fetched_dur - self.lyric_fetched_duration).abs() <= 0.5
+                        {
                             self.vm.lyrics_loading = false;
-                            if let Some(raw) = maybe_lrc {
-                                self.vm.lyrics = parse_lrc(&raw);
-                                self.vm.lyric_offset = 0.0;
-                                self.vm.lyric_active_idx = None;
-                                self.vm.lyric_prev_idx = None;
-                                self.vm.lyric_scroll = 0.0;
-                                self.vm.lyric_scroll_vel = 0.0;
-                                self.sync_lyric_pill_width();
-                                if !self.vm.lyrics.is_empty() {
-                                    self.last_anim = Instant::now();
-                                    self.ensure_anim_timer(true);
-                                }
+                            if !cands.is_empty() {
+                                let saved = self
+                                    .lyric_sync_store
+                                    .get(&self.vm.media.title, &self.vm.media.artist);
+                                self.vm.lyric_offset = saved.as_ref().map(|p| p.offset).unwrap_or(0.0);
+                                let chosen_idx = saved
+                                    .as_ref()
+                                    .map(|p| p.candidate_idx)
+                                    .unwrap_or(0)
+                                    .min(cands.len() - 1);
+                                self.vm.lyric_candidates = cands;
+                                self.apply_lyric_candidate(chosen_idx, false);
                             }
                             self.paint();
+                        }
+                    }
+                    BgEvent::LyricTranslations(track_key, cand_idx, trs) => {
+                        if track_key == self.last_lyric_track && cand_idx == self.vm.lyric_candidate_idx {
+                            self.vm.lyric_translating = false;
+                            if trs.len() == self.vm.lyrics.len() {
+                                self.vm.lyric_translations = trs;
+                                self.sync_lyric_pill_width();
+                                self.renderer.invalidate_compact();
+                                self.renderer.invalidate_expanded();
+                                self.paint();
+                            }
                         }
                     }
                     BgEvent::UpdateChecked(res) => {
@@ -1512,7 +1748,8 @@ mod imp {
                                 }
                                 if info.update_available {
                                     self.latest_release = Some(info.clone());
-                                    self.vm.update_status = UpdateStatus::Available(info);
+                                    self.vm.update_status = UpdateStatus::Available(info.clone());
+                                    self.push_update_notification(&info);
                                 } else {
                                     self.latest_release = None;
                                     self.vm.update_status = UpdateStatus::UpToDate;
@@ -1524,21 +1761,27 @@ mod imp {
                         }
                         self.paint();
                     }
-                    BgEvent::AutoUpdateChecked(res) => {
-                        if let Ok(info) = res {
+                    BgEvent::AutoUpdateChecked(res) => match res {
+                        Ok(info) => {
+                            self.auto_update_retry_count = 0;
+                            unsafe { SetTimer(self.hwnd, TIMER_AUTO_UPDATE, 14_400_000, None) };
                             {
                                 *self.app.last_update.lock().unwrap() = Some(info.clone());
                             }
                             if info.update_available {
                                 self.latest_release = Some(info.clone());
                                 self.vm.update_status = UpdateStatus::Available(info.clone());
+                                self.push_update_notification(&info);
+                                let snooze_ok = now_unix_epoch() >= self.vm.config.snoozed_update_until;
                                 if !self.vm.config.silent
+                                    && snooze_ok
                                     && self.vm.config.dismissed_update_version != info.latest_version
                                     && self.vm.update_banner.is_none()
                                 {
                                     let banner = UpdateBannerState {
                                         version: info.latest_version,
                                         current_version: info.current_version,
+                                        notes: info.notes,
                                         downloading: None,
                                         can_install: info.asset_url.is_some(),
                                     };
@@ -1555,7 +1798,19 @@ mod imp {
                                 self.paint();
                             }
                         }
-                    }
+                        Err(_) => {
+                            // Retry quickly on Windows boot before Wi-Fi is connected (+45s, then +3m)
+                            if self.auto_update_retry_count == 0 {
+                                self.auto_update_retry_count = 1;
+                                unsafe { SetTimer(self.hwnd, TIMER_AUTO_UPDATE, 45_000, None) };
+                            } else if self.auto_update_retry_count == 1 {
+                                self.auto_update_retry_count = 2;
+                                unsafe { SetTimer(self.hwnd, TIMER_AUTO_UPDATE, 180_000, None) };
+                            } else {
+                                unsafe { SetTimer(self.hwnd, TIMER_AUTO_UPDATE, 14_400_000, None) };
+                            }
+                        }
+                    },
                     BgEvent::UpdateProgress(pct) => {
                         self.vm.update_status = UpdateStatus::Downloading(pct);
                         if let Some(ref mut banner) = self.vm.update_banner {
@@ -1566,7 +1821,7 @@ mod imp {
                     }
                     BgEvent::UpdateFinished(res) => match res {
                         Ok(_) => {
-                            unsafe { PostQuitMessage(0) };
+                            unsafe { DestroyWindow(self.hwnd) };
                         }
                         Err(e) => {
                             self.vm.update_banner = None;
@@ -1690,18 +1945,24 @@ mod imp {
                             if let Ok(meta) = entry.metadata() {
                                 if meta.is_file() {
                                     let bytes = meta.len();
-                                    let speed_bps = self
-                                        .prev_dl_sizes
-                                        .get(&name)
-                                        .map(|prev| bytes.saturating_sub(*prev) as f64 / dt)
-                                        .unwrap_or(0.0)
-                                        as u64;
-                                    next_map.insert(name.clone(), bytes);
-                                    list.push(DownloadView {
-                                        name,
-                                        bytes,
-                                        speed_bps,
-                                    });
+                                    let prev_b = self.prev_dl_sizes.get(&name).copied();
+                                    let age_secs = meta
+                                        .modified()
+                                        .ok()
+                                        .and_then(|m| m.elapsed().ok())
+                                        .map(|d| d.as_secs());
+                                    if is_active_download_file(&name, bytes, prev_b, age_secs) {
+                                        let speed_bps = prev_b
+                                            .map(|prev| bytes.saturating_sub(prev) as f64 / dt)
+                                            .unwrap_or(0.0)
+                                            as u64;
+                                        next_map.insert(name.clone(), bytes);
+                                        list.push(DownloadView {
+                                            name,
+                                            bytes,
+                                            speed_bps,
+                                        });
+                                    }
                                 }
                             }
                         }
@@ -1814,12 +2075,11 @@ mod imp {
                 self.toggle_voice_type();
             }
 
-            if self.sync_fullscreen_and_zorder() {
-                return;
-            }
+            let hidden_fs = self.sync_fullscreen_and_zorder();
 
-            // Follow-cursor multi-monitor tracking (only while collapsed so clicks never jump)
-            if self.vm.config.monitor_mode == "cursor"
+            // Follow-cursor multi-monitor tracking (only while visible & collapsed so clicks never jump)
+            if !hidden_fs
+                && self.vm.config.monitor_mode == "cursor"
                 && !self.vm.expanded
                 && !self.vm.hovered_capsule
                 && !self.vm.has_overlay()
@@ -1831,14 +2091,18 @@ mod imp {
             if self.toast_until.is_some_and(|u| now >= u) {
                 self.toast_until = None;
                 self.vm.toast = None;
-                self.ensure_anim_timer(true);
+                if !hidden_fs {
+                    self.ensure_anim_timer(true);
+                }
                 need_paint = true;
             }
             if self.hud_until.is_some_and(|u| now >= u) {
                 self.hud_until = None;
                 self.vm.hud = None;
                 self.renderer.invalidate_compact();
-                self.ensure_anim_timer(true);
+                if !hidden_fs {
+                    self.ensure_anim_timer(true);
+                }
                 need_paint = true;
             }
             if self.power_confirm_until.is_some_and(|u| now >= u) {
@@ -1853,6 +2117,7 @@ mod imp {
             }
             self.check_charger_event();
 
+            // Always advance Focus Pomodoro timer even while hidden behind a fullscreen app/video
             if self.vm.timer_running {
                 if self.vm.timer_seconds > 1 {
                     self.vm.timer_seconds -= 1;
@@ -1888,6 +2153,11 @@ mod imp {
 
             self.sync_library_from_shared(true);
             self.drain_agent_queue();
+
+            if hidden_fs {
+                let _ = self.refresh_clock_label();
+                return;
+            }
 
             if self.poll_tick % 2 == 0 {
                 let had_dl = !self.vm.downloads.is_empty();
@@ -1925,9 +2195,7 @@ mod imp {
                 }
             }
 
-            let cur_hhmm = local_time().hhmm();
-            if cur_hhmm != self.vm.clock_text {
-                self.vm.clock_text = cur_hhmm;
+            if self.refresh_clock_label() {
                 if !self.vm.expanded && !self.vm.has_compact_activity() {
                     need_paint = true;
                 }
@@ -2084,13 +2352,7 @@ mod imp {
             }
             if animating_media {
                 self.vm.eq_phase += total_dt * 5.2;
-                let elapsed = now.duration_since(self.media_fetched).as_secs_f64();
-                let pos = self.media_base_pos + elapsed * self.media_clock_rate;
-                self.vm.media.position = if self.vm.media.duration > 0.0 {
-                    pos.min(self.vm.media.duration)
-                } else {
-                    pos
-                };
+                self.vm.media.position = self.media_clock.position(now, self.vm.media.duration);
                 let prev_lyric_idx = self.vm.lyric_active_idx;
                 let lyric_sliding = self.vm.advance_lyric_anim(total_dt);
                 if self.vm.lyric_active_idx != prev_lyric_idx
@@ -2099,7 +2361,7 @@ mod imp {
                     self.sync_lyric_pill_width();
                 }
                 let is_expand_collapse_morph = (self.vm.expanded && (self.vm.cur_h - self.vm.expanded_size().1).abs() > 4.0)
-                    || (!self.vm.expanded && self.vm.cur_h > 46.0);
+                    || (!self.vm.expanded && self.vm.cur_h > LYRIC_PILL_TR_H + 6.0);
                 let showing_live_lyrics = !self.vm.lyrics.is_empty()
                     && (!self.vm.expanded || self.vm.active_tab == Tab::Music);
                 let paint_interval = if lyric_sliding {
@@ -2186,7 +2448,7 @@ mod imp {
                     || self.vm.hovered_capsule
                     || self.vm.pressed_capsule
                     || self.vm.has_overlay()
-                    || self.vm.cur_h > LYRIC_PILL_H + 8.0
+                    || self.vm.cur_h > LYRIC_PILL_TR_H + 6.0
                     || self.keep_full_canvas);
             if full_canvas {
                 self.keep_full_canvas = true;
@@ -2309,7 +2571,12 @@ mod imp {
                 }
             } else if let Some((_, txt, _)) = self.vm.current_lyric_info() {
                 let text = txt.to_string();
-                self.renderer.measure_lyric_pill_w(&text, self.dpi_scale)
+                let mut w_main = self.renderer.measure_lyric_pill_w(&text, self.dpi_scale);
+                if let Some(tr) = self.vm.current_lyric_translation() {
+                    let w_tr = self.renderer.measure_lyric_pill_w(tr, self.dpi_scale);
+                    w_main = w_main.max(w_tr);
+                }
+                w_main
             } else {
                 ACTIVE_W
             };
@@ -2380,6 +2647,7 @@ mod imp {
                     self.vm.timer_is_break = false;
                     self.vm.editing_custom_focus = false;
                     self.vm.focused_field = None;
+                    self.set_keyboard_active(false);
                     self.vm.config.focus_minutes = m;
                     self.vm.custom_focus_text = m.to_string();
                     self.vm.timer_seconds = m * 60;
@@ -2665,7 +2933,44 @@ mod imp {
                     } else {
                         self.vm.lyric_offset = (self.vm.lyric_offset + tenths as f64 / 10.0).clamp(-30.0, 30.0);
                     }
+                    if !self.vm.media.title.trim().is_empty() {
+                        self.lyric_sync_store.set(
+                            &self.vm.media.title,
+                            &self.vm.media.artist,
+                            self.vm.lyric_offset,
+                            self.vm.lyric_candidate_idx,
+                        );
+                        let _ = self.lyric_sync_store.save(&self.app.directory);
+                    }
                     self.sync_lyric_pill_width();
+                }
+                Action::CycleLyricCandidate => {
+                    if self.vm.lyric_candidates.len() > 1 {
+                        let next_idx = (self.vm.lyric_candidate_idx + 1) % self.vm.lyric_candidates.len();
+                        self.vm.lyric_offset = 0.0;
+                        self.apply_lyric_candidate(next_idx, true);
+                        let label = format!(
+                            "{} {}/{}",
+                            if en { "Lyrics version" } else { "Versi lirik" },
+                            next_idx + 1,
+                            self.vm.lyric_candidates.len()
+                        );
+                        self.show_notice(label);
+                    }
+                }
+                Action::ToggleLyricsTranslate => {
+                    self.vm.config.lyrics_translate = !self.vm.config.lyrics_translate;
+                    self.save_config();
+                    if self.vm.config.lyrics_translate {
+                        self.spawn_lyric_translation();
+                    } else {
+                        self.vm.lyric_translations.clear();
+                        self.vm.lyric_translating = false;
+                        self.sync_lyric_pill_width();
+                    }
+                    self.renderer.invalidate_compact();
+                    self.renderer.invalidate_expanded();
+                    self.ensure_anim_timer(true);
                 }
                 Action::VolDown => {
                     if self.vm.config.hud_osd {
@@ -2984,18 +3289,36 @@ mod imp {
                 }
                 Action::ToggleLanguage => {
                     self.vm.config.language = if en { "id".into() } else { "en".into() };
+                    self.refresh_clock_label();
+                    if self.vm.config.lyrics_translate && !self.vm.lyrics.is_empty() {
+                        self.spawn_lyric_translation();
+                    }
                     self.save_config();
                 }
                 Action::ToggleAutoLyrics => {
                     self.vm.config.auto_lyrics = !self.vm.config.auto_lyrics;
                     if !self.vm.config.auto_lyrics {
                         self.vm.lyrics.clear();
+                        self.vm.lyric_candidates.clear();
+                        self.vm.lyric_translations.clear();
                         self.vm.lyrics_loading = false;
                     } else {
                         self.last_lyric_track.clear();
                         self.spawn_media_poll();
                     }
                     self.save_config();
+                }
+                Action::ToggleClockDate => {
+                    self.vm.config.clock_show_date = !self.vm.config.clock_show_date;
+                    self.refresh_clock_label();
+                    self.save_config();
+                    self.ensure_anim_timer(true);
+                }
+                Action::ToggleDownloadsPill => {
+                    self.vm.config.show_downloads_pill = !self.vm.config.show_downloads_pill;
+                    self.save_config();
+                    self.renderer.invalidate_compact();
+                    self.ensure_anim_timer(true);
                 }
                 Action::ToggleFullscreenHide => {
                     self.vm.config.fullscreen_auto_hide = !self.vm.config.fullscreen_auto_hide;
@@ -3010,6 +3333,12 @@ mod imp {
                     self.save_config();
                 }
                 Action::CheckUpdate => {
+                    if matches!(
+                        self.vm.update_status,
+                        UpdateStatus::Checking | UpdateStatus::Downloading(_)
+                    ) {
+                        return;
+                    }
                     self.vm.update_status = UpdateStatus::Checking;
                     let repo = self.vm.config.update_repo.clone();
                     let tx = self.bg_tx.clone();
@@ -3021,6 +3350,9 @@ mod imp {
                     });
                 }
                 Action::InstallUpdate => {
+                    if matches!(self.vm.update_status, UpdateStatus::Downloading(_)) {
+                        return;
+                    }
                     let Some(info) = self.latest_release.clone() else {
                         return;
                     };
@@ -3124,6 +3456,14 @@ mod imp {
                     self.last_anim = Instant::now();
                     self.ensure_anim_timer(true);
                 }
+                Action::SnoozeUpdateBanner => {
+                    if self.vm.update_banner.take().is_some() {
+                        self.vm.config.snoozed_update_until = now_unix_epoch().saturating_add(86_400);
+                        self.save_config();
+                    }
+                    self.last_anim = Instant::now();
+                    self.ensure_anim_timer(true);
+                }
                 Action::ImportJson => {
                     self.dialog_open = true;
                     let picked = pick_open_files(
@@ -3184,6 +3524,15 @@ mod imp {
                     let flags = MF_STRING | if checked { MF_CHECKED } else { 0 };
                     AppendMenuW(menu, flags, id, w.as_ptr());
                 };
+                if let Some(ref rel) = self.latest_release {
+                    let upd_txt = if en {
+                        format!("Update Available: v{} (Install)", rel.latest_version)
+                    } else {
+                        format!("Update Tersedia: v{} (Pasang)", rel.latest_version)
+                    };
+                    add(13, &upd_txt, false);
+                    AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
+                }
                 add(1, if en { "Open Luna Land" } else { "Buka Luna Land" }, false);
                 add(2, if en { "Expand Island" } else { "Buka Panel Island" }, self.vm.expanded);
                 add(10, if en { "Mini Mode (Double-Click)" } else { "Mode Mini (Klik 2×)" }, self.vm.peek_retracted);
@@ -3217,6 +3566,7 @@ mod imp {
                 DestroyMenu(menu);
 
                 match cmd {
+                    13 => self.handle_action(Action::InstallUpdate),
                     1 => self.handle_action(Action::OpenWebApp),
                     2 => {
                         self.set_expanded(!self.vm.expanded);
@@ -3232,9 +3582,7 @@ mod imp {
                     4 => self.handle_action(Action::ToggleFullscreenHide),
                     5 => self.handle_action(Action::ToggleLanguage),
                     6 => {
-                        self.vm.active_tab = Tab::Settings;
-                        self.set_expanded(true);
-                        self.vm.pinned = true;
+                        self.open_tab(Tab::Settings, true);
                         self.handle_action(Action::CheckUpdate);
                     }
                     12 => self.handle_action(Action::StartTour),
@@ -3529,7 +3877,7 @@ mod imp {
                         let next = host.vm.active_tab.next(if delta > 0 { -1 } else { 1 });
                         host.handle_action(Action::SelectTab(next));
                     } else {
-                        host.vm.scroll_y = (host.vm.scroll_y - (delta as f32 / 120.0) * 32.0).max(0.0);
+                        host.vm.scroll_y = (host.vm.scroll_y - (delta as f32 / 120.0) * 32.0).clamp(0.0, 600.0);
                         host.renderer.invalidate_expanded();
                         host.paint_frame();
                     }
@@ -3550,8 +3898,7 @@ mod imp {
                 }
                 unsafe { DragFinish(hdrop) };
                 if !paths.is_empty() {
-                    host.vm.active_tab = Tab::Transfer;
-                    host.set_expanded(true);
+                    host.open_tab(Tab::Transfer, false);
                     let share = host.vm.pairing_key.is_some();
                     let mut ok = 0usize;
                     for p in paths {
@@ -3689,7 +4036,7 @@ mod imp {
                         }
                     }
                     TIMER_AUTO_UPDATE => {
-                        unsafe { SetTimer(hwnd, TIMER_AUTO_UPDATE, 21_600_000, None) };
+                        unsafe { SetTimer(hwnd, TIMER_AUTO_UPDATE, 14_400_000, None) };
                         host.start_auto_update_check();
                     }
                     TIMER_COLLAPSE => {
@@ -3778,6 +4125,10 @@ mod imp {
                 host.update_peek_state();
                 return 0;
             }
+            WM_MEDIA_CHANGED => {
+                host.spawn_media_poll();
+                return 0;
+            }
             WM_WINDOWPOSCHANGING => {
                 if !host.hidden_for_fullscreen && !host.dialog_open && lparam != 0 {
                     let wp = unsafe { &mut *(lparam as *mut WINDOWPOS) };
@@ -3812,6 +4163,16 @@ mod imp {
                 if ev == PBT_APMRESUMEAUTOMATIC || ev == PBT_APMRESUMESUSPEND {
                     host.hidden_for_fullscreen = false;
                     host.refresh_target_monitor(true);
+                    if host.vm.direct_ap.is_none() {
+                        let (addrs, pref) = crate::shared::detect_lan_networks();
+                        host.vm.addresses = addrs.into_iter().map(|a| a.to_string()).collect();
+                        host.vm.selected_ip = pref
+                            .map(|a| a.to_string())
+                            .or_else(|| host.vm.addresses.first().cloned());
+                        if host.vm.pairing_key.is_some() {
+                            host.rebuild_qr();
+                        }
+                    }
                     unsafe { ShowWindow(hwnd, SW_SHOWNOACTIVATE) };
                     host.ensure_topmost();
                 } else if ev == PBT_APMPOWERSTATUSCHANGE {
@@ -3866,6 +4227,10 @@ mod imp {
                 }
                 return 0;
             }
+            WM_QUIT_ALL => {
+                unsafe { DestroyWindow(hwnd) };
+                return 0;
+            }
             WM_DESTROY => {
                 host.remove_tray_icon();
                 unsafe { PostQuitMessage(0) };
@@ -3889,10 +4254,17 @@ mod imp {
 }
 
 #[cfg(windows)]
-pub use imp::{focus_existing_app, notify_agent_ipc, run, toggle_island_from_app};
+pub use imp::{
+    focus_existing_app, notify_agent_ipc, quit_island_from_app, run, toggle_island_from_app,
+    wait_for_previous_instance_exit,
+};
 
 #[cfg(not(windows))]
 pub fn toggle_island_from_app() {}
+#[cfg(not(windows))]
+pub fn quit_island_from_app() {}
+#[cfg(not(windows))]
+pub fn wait_for_previous_instance_exit(_max_wait_ms: u64) {}
 #[cfg(not(windows))]
 pub fn notify_agent_ipc() {}
 
@@ -4165,8 +4537,9 @@ pub fn render_preview_suite(out_dir: &std::path::Path) -> std::io::Result<()> {
 
     vm.tour_step = None;
     vm.update_banner = Some(crate::island_ui::UpdateBannerState {
-        version: "0.2.3".into(),
-        current_version: "0.2.2".into(),
+        version: "0.4.0".into(),
+        current_version: "0.3.1".into(),
+        notes: "Fix Jam Idle · Lirik Sinkron v2 + Terjemahan · Pengingat Update".into(),
         downloading: None,
         can_install: true,
     });
@@ -4180,6 +4553,14 @@ pub fn render_preview_suite(out_dir: &std::path::Path) -> std::io::Result<()> {
     vm.expanded = true;
     vm.active_tab = Tab::Notifications;
     vm.notifications = vec![
+        crate::island_ui::NotificationEntry {
+            badge: "UP".into(),
+            sender: "Update v0.4.0 Tersedia".into(),
+            body: "Fix Jam Idle, Lirik Sinkron v2 + Terjemahan, & Pengingat Update.".into(),
+            time: "11:45".into(),
+            kind: "update".into(),
+            copy_text: "Update v0.4.0 Tersedia".into(),
+        },
         crate::island_ui::NotificationEntry {
             badge: "HP".into(),
             sender: "Transfer HP".into(),
@@ -4202,6 +4583,93 @@ pub fn render_preview_suite(out_dir: &std::path::Path) -> std::io::Result<()> {
     vm.cur_h = eh;
     vm.cur_r = er;
     save_shot(&mut renderer, &vm, &mut hits, "06g-notifications-tab.png")?;
+
+    // v0.4.0 visual QA shots: Idle Clock + Date, Translated Lyric Pill, Expanded Music v0.4.0
+    vm.expanded = false;
+    vm.media.available = false;
+    vm.media.playing = false;
+    vm.timer_running = false;
+    vm.pairing_key = None;
+    vm.mic_muted = None;
+    vm.privacy = Default::default();
+    vm.config.show_sys_pill = false;
+    vm.downloads.clear();
+    vm.config.clock_show_date = true;
+    vm.clock_text = "Min 27 · 11:45".into();
+    let (cw, ch) = vm.compact_base_size();
+    vm.cur_w = cw;
+    vm.cur_h = ch;
+    vm.cur_r = ch * 0.5;
+    save_shot(&mut renderer, &vm, &mut hits, "15-idle-clock-date.png")?;
+
+    vm.config.clock_show_date = false;
+    vm.config.lyrics_translate = true;
+    vm.media.available = true;
+    vm.media.playing = true;
+    vm.media.title = "Nights".into();
+    vm.media.artist = "Frank Ocean".into();
+    vm.media.duration = 307.0;
+    vm.media.position = 91.2;
+    vm.lyrics = vec![
+        crate::state::LyricLine { seconds: 86.0, text: "New beginnings, ahh".into() },
+        crate::state::LyricLine { seconds: 90.0, text: "Round your city, round the clock".into() },
+        crate::state::LyricLine { seconds: 95.0, text: "Everybody needs you".into() },
+    ];
+    vm.lyric_translations = vec![
+        "Awal yang baru, ahh".into(),
+        "Keliling kotamu, sepanjang waktu".into(),
+        "Semua orang membutuhkanmu".into(),
+    ];
+    vm.lyric_candidates = vec![
+        crate::updater::LyricCandidate {
+            source: "LRCLIB".into(),
+            track_name: "Nights".into(),
+            artist_name: "Frank Ocean".into(),
+            album_name: "Blonde".into(),
+            duration: 307.0,
+            lrc: String::new(),
+            score: 0.0,
+        },
+        crate::updater::LyricCandidate {
+            source: "LRCLIB".into(),
+            track_name: "Nights (Single)".into(),
+            artist_name: "Frank Ocean".into(),
+            album_name: "Blonde".into(),
+            duration: 306.0,
+            lrc: String::new(),
+            score: 1.2,
+        },
+        crate::updater::LyricCandidate {
+            source: "NetEase".into(),
+            track_name: "Nights (Alt)".into(),
+            artist_name: "Frank Ocean".into(),
+            album_name: "Blonde".into(),
+            duration: 308.0,
+            lrc: String::new(),
+            score: 2.0,
+        },
+    ];
+    vm.lyric_candidate_idx = 0;
+    vm.lyric_pill_w = 310.0;
+    vm.lyric_scroll = 0.0;
+    let (cw, ch) = vm.compact_base_size();
+    vm.cur_w = cw;
+    vm.cur_h = ch;
+    vm.cur_r = ch * 0.5;
+    save_shot(&mut renderer, &vm, &mut hits, "16-lyric-translated-pill.png")?;
+
+    vm.expanded = true;
+    vm.active_tab = Tab::Music;
+    vm.lyric_offset = -0.4;
+    let (ew, eh, er) = vm.expanded_size();
+    vm.cur_w = ew;
+    vm.cur_h = eh;
+    vm.cur_r = er;
+    save_shot(&mut renderer, &vm, &mut hits, "17-expanded-music-v040.png")?;
+    vm.config.lyrics_translate = false;
+    vm.lyric_translations.clear();
+    vm.lyric_candidates.clear();
+    vm.lyric_offset = 0.0;
 
     // v0.3.0 previews: Audio Device HUD, Voice Type Recording Pill, Audio Switcher tab, Voice Type tab
     vm.expanded = false;

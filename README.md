@@ -36,23 +36,23 @@ Most Dynamic Island apps on Windows wrap Electron, WebView2, or WPF and sit arou
 
 | Implementation | Idle Private RAM | Idle Working Set | Installer Size | Processes |
 | --- | ---: | ---: | ---: | ---: |
-| Luna Land v0.3.1 (Rust + Win32) | < 5.0 MB | ~1.1 MB | ~1.35 MB | 1 |
+| Luna Land v0.4.0 (Rust + Win32) | < 5.0 MB | ~1.1 MB | ~1.40 MB | 1 |
 | Typical WPF or WinUI 3 islands | 45 to 110 MB | 60 to 140 MB | 15 to 80 MB | 1 to 2 |
 | Typical Electron or WebView2 islands | 150 to 320 MB | 180 to 350 MB | 80 to 160 MB | 4 to 7 |
 
 ## What it does
 
-### Fluid island and fullscreen awareness
+### Fluid island, smart idle clock, and fullscreen awareness
 
-The pill animates on a DWM VSync loop and automatically hides when you play a fullscreen game or watch fullscreen video. Double-clicking the pill switches it into a slim ultra-mini lip at the top edge so browser tabs stay easy to click.
+The pill animates on a DWM VSync loop and automatically hides when you play a fullscreen game or watch fullscreen video (while Pomodoro focus timers keep running in the background). Double-clicking the pill switches it into a slim ultra-mini lip at the top edge so browser tabs stay easy to click. The idle clock supports an optional compact date display and ignores stale or abandoned browser `.crdownload`/`.part` files.
 
-### Live synced lyrics
+### Live synced lyrics and real-time translation
 
-Media controls hook straight into Windows SMTC (Spotify, YouTube in Chrome or Edge, Apple Music, and local players). Synced lyrics are fetched automatically from LRCLIB matched by track duration, with inline 0.2s timing adjustment and native Windows GDI font fallback for Mandarin, Japanese, Korean, Thai, Arabic, and Cyrillic text.
+Media controls hook straight into Windows SMTC events (Spotify, YouTube in Chrome or Edge, Apple Music, and local players) with an anti-timewarp playhead clock that stays locked across track changes, pauses, and seeks. Synced lyrics are matched by title, artist, album, and track duration via LRCLIB with automatic NetEase Cloud Music fallback, multi-version switching (`1/N`), persistent per-song timing offsets, optional real-time translation (`ID`/`EN`) with local disk caching, and native Windows GDI font fallback for Mandarin, Japanese, Korean, Thai, Arabic, and Cyrillic text.
 
-### Notifications tab
+### Notifications tab and in-app update reminders
 
-The built-in Notifications tab (bell icon with a blue unread dot) keeps recent phone transfers, incoming notes, and AI agent alerts in one scrollable feed inside the island so you can copy or clear updates without opening another window.
+The built-in Notifications tab (bell icon with a blue unread dot) keeps recent phone transfers, incoming notes, AI agent alerts, and release update reminders in one scrollable feed inside the island. When a new GitHub Release ships, Luna Land alerts you across the island banner (with changelog preview and 24-hour snooze), Notifications tab, tray menu, and Desktop App.
 
 ### Offline phone transfer
 

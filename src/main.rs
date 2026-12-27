@@ -71,6 +71,8 @@ struct Args {
     #[arg(long)]
     background: bool,
     #[arg(long)]
+    relaunch: bool,
+    #[arg(long)]
     mcp: bool,
     #[arg(long)]
     render_preview: Option<PathBuf>,
@@ -192,8 +194,12 @@ fn install_panic_hook(data_dir: PathBuf) {
 }
 
 fn main() -> Result<(), Box<dyn Error>> {
-    cleanup_old_binary();
     let args = Args::parse();
+    #[cfg(windows)]
+    if args.relaunch {
+        island_win::wait_for_previous_instance_exit(5_000);
+    }
+    cleanup_old_binary();
 
     if let Some(out_dir) = args.render_preview {
         island_win::render_preview_suite(&out_dir)?;

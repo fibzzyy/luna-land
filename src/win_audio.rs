@@ -21,8 +21,8 @@ mod imp {
     };
     use windows::Win32::System::Com::StructuredStorage::PropVariantClear;
     use windows::Win32::System::Com::{
-        CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree,
-        STGM_READ,
+        CLSCTX_ALL, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree,
+        CoUninitialize, STGM_READ,
     };
     use windows::Win32::UI::Shell::PropertiesSystem::{IPropertyStore, PROPERTYKEY};
     use windows::core::{GUID, HRESULT, PCWSTR};
@@ -35,12 +35,6 @@ mod imp {
     const PKEY_ENUMERATOR_NAME: PROPERTYKEY = PROPERTYKEY {
         fmtid: GUID::from_u128(0xa45c254e_df1c_4efd_8020_67d146a850e0),
         pid: 24,
-    };
-
-    // DEVPKEY_Device_ContainerId = {8C7ED206-3F8A-4827-B3AB-AE9E1FAEFC6C}, 2
-    const PKEY_CONTAINER_ID: PROPERTYKEY = PROPERTYKEY {
-        fmtid: GUID::from_u128(0x8c7ed206_3f8a_4827_b3ab_ae9e1faefc6c),
-        pid: 2,
     };
 
     #[repr(C)]
@@ -74,9 +68,23 @@ mod imp {
         ) -> HRESULT;
     }
 
-    fn ensure_com() {
-        unsafe {
-            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+    struct ComGuard(bool);
+
+    impl ComGuard {
+        fn acquire() -> Self {
+            // Use STA so the UI thread is never poisoned into MTA (which breaks OLE DoDragDrop).
+            // If a worker thread is already MTA, CoInitializeEx returns RPC_E_CHANGED_MODE (is_err)
+            // and MMDevice APIs still work without touching its COM refcount.
+            let hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+            Self(hr.is_ok())
+        }
+    }
+
+    impl Drop for ComGuard {
+        fn drop(&mut self) {
+            if self.0 {
+                unsafe { CoUninitialize() };
+            }
         }
     }
 
@@ -144,175 +152,9 @@ mod imp {
         t.to_string()
     }
 
-    fn read_bt_battery_from_registry(container_id: Option<&str>, dev_name: &str) -> Option<u8> {
-        // Lightweight PnP registry lookup for Bluetooth Hands-Free / Battery property
-        // under HKLM\SYSTEM\CurrentControlSet\Enum\BTHENUM\<id>\<inst>\Properties\{104EA319-6EE2-4701-BD47-8DDBF425BBE5}\0002
-        use windows_sys::Win32::System::Registry::{
-            HKEY, HKEY_LOCAL_MACHINE, KEY_READ, REG_BINARY, REG_DWORD, RegCloseKey, RegEnumKeyExW,
-            RegOpenKeyExW, RegQueryValueExW,
-        };
-
-        fn wide_z(s: &str) -> Vec<u16> {
-            s.encode_utf16().chain([0]).collect()
-        }
-
-        let needle_cid = container_id
-            .map(|c| c.trim_matches(['{', '}']).to_ascii_lowercase())
-            .filter(|c| c.len() >= 16);
-        let needle_name = dev_name.to_ascii_lowercase();
-        let root_path = wide_z(r"SYSTEM\CurrentControlSet\Enum\BTHENUM");
-
-        unsafe {
-            let mut hroot: HKEY = std::ptr::null_mut();
-            if RegOpenKeyExW(HKEY_LOCAL_MACHINE, root_path.as_ptr(), 0, KEY_READ, &mut hroot) != 0 {
-                return None;
-            }
-            let mut found: Option<u8> = None;
-            let mut idx1 = 0u32;
-            let mut sub1 = [0u16; 256];
-            loop {
-                let mut len1 = sub1.len() as u32;
-                if RegEnumKeyExW(
-                    hroot,
-                    idx1,
-                    sub1.as_mut_ptr(),
-                    &mut len1,
-                    std::ptr::null_mut(),
-                    std::ptr::null_mut(),
-                    std::ptr::null_mut(),
-                    std::ptr::null_mut(),
-                ) != 0
-                {
-                    break;
-                }
-                idx1 += 1;
-                if idx1 > 64 {
-                    break;
-                }
-                let mut hdev: HKEY = std::ptr::null_mut();
-                if RegOpenKeyExW(hroot, sub1.as_ptr(), 0, KEY_READ, &mut hdev) != 0 {
-                    continue;
-                }
-                let mut idx2 = 0u32;
-                let mut sub2 = [0u16; 256];
-                loop {
-                    let mut len2 = sub2.len() as u32;
-                    if RegEnumKeyExW(
-                        hdev,
-                        idx2,
-                        sub2.as_mut_ptr(),
-                        &mut len2,
-                        std::ptr::null_mut(),
-                        std::ptr::null_mut(),
-                        std::ptr::null_mut(),
-                        std::ptr::null_mut(),
-                    ) != 0
-                    {
-                        break;
-                    }
-                    idx2 += 1;
-                    if idx2 > 32 {
-                        break;
-                    }
-                    let mut hinst: HKEY = std::ptr::null_mut();
-                    if RegOpenKeyExW(hdev, sub2.as_ptr(), 0, KEY_READ, &mut hinst) != 0 {
-                        continue;
-                    }
-                    let mut matched = false;
-                    if let Some(ref cid) = needle_cid {
-                        let k = wide_z("ContainerID");
-                        let mut buf = [0u16; 128];
-                        let mut blen = (buf.len() * 2) as u32;
-                        let mut ty = 0u32;
-                        if RegQueryValueExW(
-                            hinst,
-                            k.as_ptr(),
-                            std::ptr::null(),
-                            &mut ty,
-                            buf.as_mut_ptr() as *mut u8,
-                            &mut blen,
-                        ) == 0
-                        {
-                            let s = String::from_utf16_lossy(&buf[..(blen as usize / 2).min(buf.len())])
-                                .trim_matches(['\0', '{', '}'])
-                                .to_ascii_lowercase();
-                            if s == *cid {
-                                matched = true;
-                            }
-                        }
-                    }
-                    if !matched && !needle_name.is_empty() {
-                        let k = wide_z("FriendlyName");
-                        let mut buf = [0u16; 256];
-                        let mut blen = (buf.len() * 2) as u32;
-                        let mut ty = 0u32;
-                        if RegQueryValueExW(
-                            hinst,
-                            k.as_ptr(),
-                            std::ptr::null(),
-                            &mut ty,
-                            buf.as_mut_ptr() as *mut u8,
-                            &mut blen,
-                        ) == 0
-                        {
-                            let s = String::from_utf16_lossy(&buf[..(blen as usize / 2).min(buf.len())])
-                                .trim_end_matches('\0')
-                                .to_ascii_lowercase();
-                            if !s.is_empty() && (s.contains(&needle_name) || needle_name.contains(&s)) {
-                                matched = true;
-                            }
-                        }
-                    }
-                    if matched {
-                        let batt_sub = wide_z(r"Properties\{104EA319-6EE2-4701-BD47-8DDBF425BBE5}\0002");
-                        let mut hprop: HKEY = std::ptr::null_mut();
-                        if RegOpenKeyExW(hinst, batt_sub.as_ptr(), 0, KEY_READ, &mut hprop) == 0 {
-                            let mut val = [0u8; 8];
-                            let mut vlen = val.len() as u32;
-                            let mut ty = 0u32;
-                            if RegQueryValueExW(
-                                hprop,
-                                std::ptr::null(),
-                                std::ptr::null(),
-                                &mut ty,
-                                val.as_mut_ptr(),
-                                &mut vlen,
-                            ) == 0
-                                && vlen >= 1
-                            {
-                                let pct = if ty == REG_DWORD && vlen >= 4 {
-                                    u32::from_le_bytes([val[0], val[1], val[2], val[3]])
-                                } else if ty == REG_BINARY || vlen >= 1 {
-                                    val[0] as u32
-                                } else {
-                                    255
-                                };
-                                if pct <= 100 {
-                                    found = Some(pct as u8);
-                                }
-                            }
-                            RegCloseKey(hprop);
-                        }
-                    }
-                    RegCloseKey(hinst);
-                    if found.is_some() {
-                        break;
-                    }
-                }
-                RegCloseKey(hdev);
-                if found.is_some() {
-                    break;
-                }
-            }
-            RegCloseKey(hroot);
-            found
-        }
-    }
-
     unsafe fn inspect_render_device(
         device: &IMMDevice,
         default_id: Option<&str>,
-        query_battery: bool,
     ) -> Option<AudioOutputDevice> {
         let id_pwstr = unsafe { device.GetId().ok()? };
         let id = unsafe { id_pwstr.to_string().unwrap_or_default() };
@@ -327,25 +169,19 @@ mod imp {
                 .unwrap_or_else(|| "Audio Output".to_string())
         };
         let enumerator = unsafe { prop_to_string(&store, &PKEY_ENUMERATOR_NAME).unwrap_or_default() };
-        let container_id = unsafe { prop_to_string(&store, &PKEY_CONTAINER_ID) };
         let is_bluetooth = looks_like_bluetooth(&raw_name, &enumerator, &id);
         let name = clean_device_display_name(&raw_name);
-        let battery_pct = if is_bluetooth && query_battery {
-            read_bt_battery_from_registry(container_id.as_deref(), &name)
-        } else {
-            None
-        };
         Some(AudioOutputDevice {
             is_default: default_id.is_some_and(|d| d == id),
             id,
             name,
             is_bluetooth,
-            battery_pct,
+            battery_pct: None,
         })
     }
 
     pub fn current_default_audio_output() -> Option<AudioOutputDevice> {
-        ensure_com();
+        let _com = ComGuard::acquire();
         unsafe {
             let enumerator: IMMDeviceEnumerator =
                 CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).ok()?;
@@ -353,12 +189,12 @@ mod imp {
             let id_pwstr = dev.GetId().ok()?;
             let id = id_pwstr.to_string().unwrap_or_default();
             CoTaskMemFree(Some(id_pwstr.0 as *const c_void));
-            inspect_render_device(&dev, Some(&id), true)
+            inspect_render_device(&dev, Some(&id))
         }
     }
 
     pub fn list_audio_outputs() -> Vec<AudioOutputDevice> {
-        ensure_com();
+        let _com = ComGuard::acquire();
         unsafe {
             let Ok(enumerator): Result<IMMDeviceEnumerator, _> =
                 CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)
@@ -381,7 +217,7 @@ mod imp {
             let mut out = Vec::with_capacity(count as usize);
             for i in 0..count {
                 if let Ok(dev) = collection.Item(i) {
-                    if let Some(item) = inspect_render_device(&dev, default_id.as_deref(), true) {
+                    if let Some(item) = inspect_render_device(&dev, default_id.as_deref()) {
                         out.push(item);
                     }
                 }
@@ -395,7 +231,7 @@ mod imp {
         if device_id.is_empty() {
             return false;
         }
-        ensure_com();
+        let _com = ComGuard::acquire();
         let wide_id: Vec<u16> = device_id.encode_utf16().chain([0]).collect();
         unsafe {
             let mut raw: *mut c_void = std::ptr::null_mut();
@@ -420,7 +256,7 @@ mod imp {
     }
 
     pub fn set_mic_mute(mute: bool) -> Result<bool, String> {
-        ensure_com();
+        let _com = ComGuard::acquire();
         unsafe {
             let enumerator: IMMDeviceEnumerator =
                 CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)
@@ -444,7 +280,7 @@ mod imp {
     }
 
     pub fn is_mic_muted() -> Option<bool> {
-        ensure_com();
+        let _com = ComGuard::acquire();
         unsafe {
             let enumerator: IMMDeviceEnumerator =
                 CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).ok()?;
@@ -474,7 +310,6 @@ mod imp {
     }
 
     fn default_render_volume() -> Option<IAudioEndpointVolume> {
-        ensure_com();
         unsafe {
             let enumerator: IMMDeviceEnumerator =
                 CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).ok()?;
@@ -484,6 +319,7 @@ mod imp {
     }
 
     pub fn get_master_volume() -> Option<(f32, bool)> {
+        let _com = ComGuard::acquire();
         let vol = default_render_volume()?;
         unsafe {
             let level = vol.GetMasterVolumeLevelScalar().ok()?;
@@ -493,6 +329,7 @@ mod imp {
     }
 
     pub fn step_master_volume(delta: f32) -> Option<(f32, bool)> {
+        let _com = ComGuard::acquire();
         let vol = default_render_volume()?;
         unsafe {
             let cur = vol.GetMasterVolumeLevelScalar().ok()?;
@@ -509,6 +346,7 @@ mod imp {
     }
 
     pub fn toggle_master_mute() -> Option<(f32, bool)> {
+        let _com = ComGuard::acquire();
         let vol = default_render_volume()?;
         unsafe {
             let cur_mute = vol.GetMute().ok()?.as_bool();

@@ -657,7 +657,8 @@ mod imp {
                 RegCloseKey(hsub);
                 if got_start && start_val > 0 && got_stop && stop_val == 0 {
                     let clean = clean_consent_app_name(&sub_name);
-                    if !clean.eq_ignore_ascii_case("Luna Land") && !clean.eq_ignore_ascii_case("luna-land") {
+                    let low = clean.to_ascii_lowercase();
+                    if !low.starts_with("luna land") && !low.starts_with("luna-land") {
                         active_app = Some(clean);
                         break;
                     }
@@ -1030,9 +1031,19 @@ mod imp {
         use windows::Win32::System::Com::IDataObject;
         use windows::Win32::System::Ole::{
             DROPEFFECT, DROPEFFECT_COPY, DROPEFFECT_LINK, DoDragDrop, IDropSource, OleInitialize,
+            OleUninitialize,
         };
         use windows::Win32::UI::Shell::{ILFree, IShellFolder, SHBindToParent, SHParseDisplayName};
         use windows::core::{PCWSTR, Result as WinResult};
+
+        struct OleGuard(bool);
+        impl Drop for OleGuard {
+            fn drop(&mut self) {
+                if self.0 {
+                    unsafe { OleUninitialize() };
+                }
+            }
+        }
 
         let abs = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
         let s = abs.to_string_lossy();
@@ -1040,7 +1051,7 @@ mod imp {
         let wpath = wide(clean);
 
         unsafe {
-            let _ = OleInitialize(None);
+            let _ole = OleGuard(OleInitialize(None).is_ok());
             let mut pidl = std::ptr::null_mut();
             if SHParseDisplayName(PCWSTR(wpath.as_ptr()), None, &mut pidl, 0, None).is_err()
                 || pidl.is_null()
@@ -1434,6 +1445,23 @@ mod imp {
         }
     }
 
+    pub(crate) fn sanitize_save_filename(raw: &str) -> String {
+        let mut out = String::with_capacity(raw.len());
+        for ch in raw.chars() {
+            if ch.is_control() || matches!(ch, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*') {
+                out.push('_');
+            } else {
+                out.push(ch);
+            }
+        }
+        let trimmed = out.trim().trim_end_matches(['.', ' ']);
+        if trimmed.is_empty() {
+            "file".to_string()
+        } else {
+            trimmed.to_string()
+        }
+    }
+
     pub fn pick_save_file(owner: HWND, title: &str, default_name: &str, filters: &[(&str, &str)]) -> Option<PathBuf> {
         let mut filter_w: Vec<u16> = Vec::new();
         for (label, pat) in filters {
@@ -1445,8 +1473,9 @@ mod imp {
         filter_w.push(0);
 
         let title_w = wide(title);
+        let safe_default = sanitize_save_filename(default_name);
         let mut buf = vec![0u16; 4096];
-        for (i, ch) in default_name.encode_utf16().take(buf.len() - 1).enumerate() {
+        for (i, ch) in safe_default.encode_utf16().take(buf.len() - 1).enumerate() {
             buf[i] = ch;
         }
         let mut ofn: OPENFILENAMEW = unsafe { std::mem::zeroed() };
@@ -1765,5 +1794,13 @@ mod tests {
             assert!(g.advance_width >= 6.0, "invalid advance for '{ch}'");
             assert!(g.bitmap.iter().any(|&v| v > 128), "blank pixels for '{ch}'");
         }
+    }
+
+    #[test]
+    fn sanitize_save_filename_strips_windows_illegal_chars() {
+        use super::imp::sanitize_save_filename;
+        assert_eq!(sanitize_save_filename("report: 2026/05?.pdf"), "report_ 2026_05_.pdf");
+        assert_eq!(sanitize_save_filename("  hello*world.txt. "), "hello_world.txt");
+        assert_eq!(sanitize_save_filename("...   "), "file");
     }
 }

@@ -199,7 +199,12 @@ pub fn ensure_phone_server_started(app: &Shared) {
                             let _ = stop_rx.await;
                         })
                         .await;
-                    app_clone.phone_port.store(0, Ordering::SeqCst);
+                    let _ = app_clone.phone_port.compare_exchange(
+                        port,
+                        0,
+                        Ordering::SeqCst,
+                        Ordering::SeqCst,
+                    );
                 } else {
                     let _ = port_tx.send(0);
                 }
@@ -263,9 +268,6 @@ pub fn start_direct_offline(app: &Shared) -> Result<DirectApInfo, String> {
         info
     };
     activate_saved_pairing(app);
-    if !crate::win_system::is_public_firewall_allowed() {
-        let _ = crate::win_system::request_public_firewall_allow();
-    }
     Ok(info)
 }
 
