@@ -9,8 +9,24 @@ use std::sync::{
 
 pub const WHISPER_BIN_URL: &str =
     "https://github.com/ggml-org/whisper.cpp/releases/download/b5907/whisper-bin-x64.zip";
+pub const WHISPER_BIN_SHA256: &str =
+    "ecca07b277d943e9b9f4712856a144b857271a6b333104e511e1988e80db582b";
 pub const WHISPER_MODEL_TINY_URL: &str =
     "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-tiny.bin";
+
+fn verify_sha256(path: &Path, expected: &str) -> Result<(), String> {
+    use sha2::{Digest, Sha256};
+
+    let bytes = std::fs::read(path).map_err(|e| format!("Cannot read downloaded file: {e}"))?;
+    let actual = format!("{:x}", Sha256::digest(&bytes));
+    if actual != expected {
+        let _ = std::fs::remove_file(path);
+        return Err(format!(
+            "Downloaded file checksum mismatch (expected {expected}, got {actual})"
+        ));
+    }
+    Ok(())
+}
 
 pub fn voice_dir(data_dir: &Path) -> PathBuf {
     data_dir.join("voice")
@@ -67,6 +83,7 @@ pub fn install_local_ai<F: Fn(u8, &str)>(data_dir: &Path, on_progress: F) -> Res
         crate::updater::https_download_to_file(WHISPER_BIN_URL, &zip_path, 120_000, |pct| {
             on_progress((pct / 5).clamp(2, 20), "engine");
         })?;
+        verify_sha256(&zip_path, WHISPER_BIN_SHA256)?;
         on_progress(22, "extract");
         #[cfg(windows)]
         {

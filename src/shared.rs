@@ -185,9 +185,10 @@ pub fn ensure_phone_server_started(app: &Shared) {
     std::thread::spawn(move || {
         if let Ok(rt) = tokio::runtime::Builder::new_current_thread().enable_all().build() {
             rt.block_on(async move {
-                let bound = match tokio::net::TcpListener::bind((Ipv4Addr::UNSPECIFIED, PREFERRED_PHONE_PORT)).await {
+                let bind_ip = app_clone.preferred.unwrap_or(Ipv4Addr::LOCALHOST);
+                let bound = match tokio::net::TcpListener::bind((bind_ip, PREFERRED_PHONE_PORT)).await {
                     Ok(l) => Ok(l),
-                    Err(_) => tokio::net::TcpListener::bind((Ipv4Addr::UNSPECIFIED, 0)).await,
+                    Err(_) => tokio::net::TcpListener::bind((bind_ip, 0)).await,
                 };
                 if let Ok(listener) = bound {
                     let port = listener.local_addr().map(|a| a.port()).unwrap_or(0);

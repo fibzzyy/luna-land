@@ -272,7 +272,8 @@ async fn async_headless(args: Args) -> Result<(), Box<dyn Error>> {
     let app = load_app(resolve_data_dir(args.data_dir))?;
     let desk_address = SocketAddrV4::new(Ipv4Addr::LOCALHOST, args.desktop_port);
     let desktop = TcpListener::bind(desk_address).await?;
-    let phone = TcpListener::bind(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0)).await?;
+    let phone_ip = app.preferred.unwrap_or(Ipv4Addr::LOCALHOST);
+    let phone = TcpListener::bind(SocketAddrV4::new(phone_ip, 0)).await?;
     let desktop_port = desktop.local_addr()?.port();
     let phone_port = phone.local_addr()?.port();
     app.phone_port.store(phone_port, Ordering::SeqCst);
