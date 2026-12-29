@@ -399,6 +399,100 @@ fn variant_penalty(query_full: &str, cand_full: &str) -> f64 {
     pen
 }
 
+fn lyric_max_raw_timestamp(lrc: &str) -> Option<f64> {
+    let mut max_ts: Option<f64> = None;
+    for raw_line in lrc.lines() {
+        let mut s = raw_line.trim();
+        while let Some(rest) = s.strip_prefix('[') {
+            let Some(end) = rest.find(']') else { break };
+            let tag = &rest[..end];
+            if let Some((m, sec)) = tag.split_once(':') {
+                if let (Ok(mm), Ok(ss)) = (m.trim().parse::<f64>(), sec.trim().parse::<f64>()) {
+                    let t = mm * 60.0 + ss;
+                    if t.is_finite() && t >= 0.0 {
+                        max_ts = Some(max_ts.map_or(t, |cur| cur.max(t)));
+                    }
+                }
+            }
+            s = rest[end + 1..].trim_start();
+        }
+    }
+    max_ts
+}
+
+fn norm_lyric_key(text: &str) -> String {
+    text.chars()
+        .filter(|c| c.is_alphanumeric())
+        .flat_map(|c| c.to_lowercase())
+        .collect()
+}
+
+/// True when two synced LRC files represent essentially the same timing version
+/// (e.g. near-identical LRCLIB reposts shifted by 0.02s - 0.5s).
+fn lyrics_timing_match(a: &str, b: &str) -> bool {
+    let pa = crate::state::parse_lrc(a);
+    let pb = crate::state::parse_lrc(b);
+    let mut map_b: std::collections::HashMap<String, Vec<f64>> = std::collections::HashMap::new();
+    for line in &pb {
+        let k = norm_lyric_key(&line.text);
+        if k.len() >= 6 {
+            map_b.entry(k).or_default().push(line.seconds);
+        }
+    }
+    let mut matched = 0usize;
+    let mut checked = 0usize;
+    for line in &pa {
+        let k = norm_lyric_key(&line.text);
+        if k.len() < 6 {
+            continue;
+        }
+        if let Some(times) = map_b.get(&k) {
+            checked += 1;
+            if times.iter().any(|t| (t - line.seconds).abs() <= 2.0) {
+                matched += 1;
+            }
+        }
+    }
+    matched >= 3 && matched * 2 >= checked
+}
+
+fn apply_cross_source_consensus_and_dedup(candidates: &mut Vec<LyricCandidate>) -> Vec<LyricCandidate> {
+    // Only reward agreement BETWEEN independent sources (e.g. LRCLIB vs NetEase)
+    // so multiple duplicate uploads of a bad MV-shifted lyric on one site cannot outvote studio sync.
+    let n = candidates.len();
+    let mut has_cross_match = vec![false; n];
+    for i in 0..n {
+        for j in (i + 1)..n {
+            if candidates[i].source != candidates[j].source
+                && lyrics_timing_match(&candidates[i].lrc, &candidates[j].lrc)
+            {
+                has_cross_match[i] = true;
+                has_cross_match[j] = true;
+            }
+        }
+    }
+    for (i, c) in candidates.iter_mut().enumerate() {
+        if has_cross_match[i] {
+            c.score -= 6.0;
+        }
+    }
+    candidates.sort_by(|a, b| a.score.total_cmp(&b.score));
+
+    let mut deduped: Vec<LyricCandidate> = Vec::new();
+    for cand in candidates.drain(..) {
+        let dup = deduped
+            .iter()
+            .any(|existing| existing.lrc.trim() == cand.lrc.trim() || lyrics_timing_match(&existing.lrc, &cand.lrc));
+        if !dup {
+            deduped.push(cand);
+            if deduped.len() >= 5 {
+                break;
+            }
+        }
+    }
+    deduped
+}
+
 fn score_lrclib_candidate(
     raw_query_full: &str,
     want_title: &str,
@@ -427,6 +521,12 @@ fn score_lrclib_candidate(
             }
             if duration_sec >= 60.0 && last_line.seconds < duration_sec * 0.35 {
                 partial_pen = 15.0;
+            }
+        }
+        // Catch MV-shifted uploads whose trailing timestamp (even blank end marker) exceeds studio length.
+        if let Some(max_raw_ts) = lyric_max_raw_timestamp(lrc) {
+            if max_raw_ts > duration_sec + 0.5 && max_raw_ts <= duration_sec + 6.5 {
+                partial_pen += 6.0;
             }
         }
     }
@@ -778,39 +878,30 @@ pub fn fetch_auto_lyrics_candidates(
         }
     }
 
-    // 5. Deduplicate LRCLIB first so we know how many truly distinct timing versions exist,
-    // then pull NetEase Cloud Music fallback if < 2 unique versions, weak score, or non-ASCII track.
+    // 5. Group LRCLIB by distinct timing cluster (not exact string match, so 0.02s-0.5s reposts
+    // do not fool diversity checks), then cross-check NetEase whenever diversity is low, score is
+    // weak, best LRCLIB file runs past track duration, or the track contains non-ASCII text.
     candidates.sort_by(|a, b| a.score.total_cmp(&b.score));
-    let mut unique_lrclib = 0usize;
-    let mut seen_lrc: Vec<String> = Vec::new();
+    let mut timing_clusters: Vec<String> = Vec::new();
     for c in &candidates {
-        let t = c.lrc.trim();
-        if !seen_lrc.iter().any(|s| s == t) {
-            seen_lrc.push(t.to_string());
-            unique_lrclib += 1;
+        if !timing_clusters.iter().any(|s| s == c.lrc.trim() || lyrics_timing_match(s, &c.lrc)) {
+            timing_clusters.push(c.lrc.clone());
         }
     }
-    let need_netease = unique_lrclib < 2
-        || candidates.first().is_some_and(|c| c.score > 4.0)
+    let best_over_dur = (15.0..=1800.0).contains(&duration_sec)
+        && candidates.first().is_some_and(|c| {
+            lyric_max_raw_timestamp(&c.lrc).is_some_and(|t| t > duration_sec + 0.5)
+        });
+    let need_netease = timing_clusters.len() < 3
+        || best_over_dur
+        || candidates.first().is_some_and(|c| c.score > 2.0)
         || !raw_full.is_ascii();
     if need_netease {
         let ne = fetch_netease_candidates(&raw_full, &eff_title, &eff_artist, clean_album, duration_sec);
         candidates.extend(ne);
-        candidates.sort_by(|a, b| a.score.total_cmp(&b.score));
     }
 
-    // Deduplicate identical synced LRC text while preserving best-scored order
-    let mut deduped: Vec<LyricCandidate> = Vec::new();
-    for cand in candidates {
-        let dup = deduped.iter().any(|existing| existing.lrc.trim() == cand.lrc.trim());
-        if !dup {
-            deduped.push(cand);
-            if deduped.len() >= 5 {
-                break;
-            }
-        }
-    }
-    deduped
+    apply_cross_source_consensus_and_dedup(&mut candidates)
 }
 
 #[allow(dead_code)]
@@ -1720,6 +1811,79 @@ mod tests {
         assert!(studio < sped_up, "studio ({studio}) must beat sped_up ({sped_up})");
         assert!(way_off.is_none(), "candidate >25s off must be rejected");
         assert!(exceeds_dur.is_none(), "Fits() must reject lyrics past song duration");
+    }
+
+    #[test]
+    fn cross_source_consensus_beats_shifted_lrclib_duplicates_and_dedups_clusters() {
+        let lrc_mv_a = "\
+[02:31.39] Tapi kau selalu di hatiku, wo-oh, wo-oh
+[02:53.96] Bagaimana
+[03:04.43] Oh-oh-oh
+[03:09.50] Bagaimana kalau aku tidak baik-baik saja?
+[03:53.41] ";
+        let lrc_mv_b = "\
+[02:31.29] Tapi kau selalu di hatiku, wo-oh, wo-oh
+[02:53.86] Bagaimana
+[03:04.33] Oh-oh-oh
+[03:09.40] Bagaimana kalau aku tidak baik-baik saja?
+[03:53.31] ";
+        let lrc_studio_lrclib = "\
+[02:19.41] Tapi kau selalu di hatiku, wo-wo
+[02:39.66] Bagaimana?
+[02:58.19] Bagaimana kalau aku tidak baik-baik saja?
+[03:06.27] Terus mengingatmu, memikirkanmu, semua tentang dirimu
+[03:37.96] ";
+        let lrc_studio_netease = "\
+[02:19.40] Tapi kau selalu di hatiku, wo-wo
+[02:39.65] Bagaimana?
+[02:58.18] Bagaimana kalau aku tidak baik-baik saja?
+[03:06.26] Terus mengingatmu, memikirkanmu, semua tentang dirimu
+[03:37.95] ";
+        assert!(lyrics_timing_match(lrc_mv_a, lrc_mv_b));
+        assert!(lyrics_timing_match(lrc_studio_lrclib, lrc_studio_netease));
+        assert!(!lyrics_timing_match(lrc_mv_a, lrc_studio_netease));
+
+        // Even when shifted LRCLIB gets a slightly better raw metadata score,
+        // the studio pair agreed across LRCLIB + NetEase AND avoids the over-duration penalty.
+        let s_mv = score_lrclib_candidate(
+            "Bagaimana Kalau Aku Tidak Baik Baik Saja Judika",
+            "Bagaimana Kalau Aku Tidak Baik Baik Saja",
+            "Judika",
+            "Bagaimana Kalau Aku Tidak Baik Baik Saja",
+            231.8,
+            "Bagaimana Kalau Aku Tidak Baik Baik Saja",
+            "Judika",
+            "Bagaimana Kalau Aku Tidak Baik Baik Saja",
+            232.0,
+            lrc_mv_a,
+            0,
+        )
+        .unwrap();
+        let s_studio_ne = score_lrclib_candidate(
+            "Bagaimana Kalau Aku Tidak Baik Baik Saja Judika",
+            "Bagaimana Kalau Aku Tidak Baik Baik Saja",
+            "Judika",
+            "Bagaimana Kalau Aku Tidak Baik Baik Saja",
+            231.8,
+            "Bagaimana Kalau Aku Tidak Baik Baik Saja",
+            "Judika",
+            "Bagaimana Kalau Aku Tidak Baik Baik Saja",
+            231.8,
+            lrc_studio_netease,
+            0,
+        )
+        .unwrap();
+        assert!(s_studio_ne < s_mv, "over-duration trailing timestamp must penalize shifted MV upload");
+
+        let mut cands = vec![
+            LyricCandidate { source: "LRCLIB".into(), track_name: "Judika".into(), artist_name: "Judika".into(), album_name: "".into(), duration: 232.0, lrc: lrc_mv_a.into(), score: s_mv },
+            LyricCandidate { source: "LRCLIB".into(), track_name: "Judika".into(), artist_name: "Judika".into(), album_name: "".into(), duration: 232.0, lrc: lrc_mv_b.into(), score: s_mv + 0.1 },
+            LyricCandidate { source: "LRCLIB".into(), track_name: "Judika".into(), artist_name: "Judika Entertainment".into(), album_name: "".into(), duration: 233.0, lrc: lrc_studio_lrclib.into(), score: s_mv + 3.0 },
+            LyricCandidate { source: "NetEase".into(), track_name: "Judika".into(), artist_name: "Judika".into(), album_name: "".into(), duration: 231.8, lrc: lrc_studio_netease.into(), score: s_studio_ne + 0.5 },
+        ];
+        let ranked = apply_cross_source_consensus_and_dedup(&mut cands);
+        assert_eq!(ranked.len(), 2, "near-identical MV and studio pairs must collapse into 2 distinct timing clusters");
+        assert!(ranked[0].lrc.contains("02:58.1"), "studio consensus candidate must rank #1");
     }
 
     #[cfg(windows)]

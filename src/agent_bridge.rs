@@ -44,6 +44,8 @@ fn queue_dir(data_dir: &Path) -> PathBuf {
     data_dir.join("agent-queue")
 }
 
+static QUEUE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 pub fn enqueue_command(data_dir: &Path, cmd: &AgentCommand) -> Result<(), String> {
     let dir = queue_dir(data_dir);
     std::fs::create_dir_all(&dir).map_err(|e| format!("Failed creating agent queue: {e}"))?;
@@ -51,7 +53,8 @@ pub fn enqueue_command(data_dir: &Path, cmd: &AgentCommand) -> Result<(), String
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis())
         .unwrap_or(0);
-    let stem = format!("{ts:016}-{}", Uuid::new_v4().simple());
+    let seq = QUEUE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let stem = format!("{ts:016}-{seq:08}-{}", Uuid::new_v4().simple());
     let tmp = dir.join(format!("{stem}.next"));
     let final_path = dir.join(format!("{stem}.json"));
     let payload = serde_json::to_vec(cmd).map_err(|e| e.to_string())?;

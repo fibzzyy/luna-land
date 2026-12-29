@@ -248,6 +248,11 @@ mod imp {
         cached_artist: String,
         cached_album: String,
         cached_thumb_sig: u64,
+        cached_thumb_bytes_hash: u64,
+        prev_track_thumb_hash: u64,
+        prev_track_album: String,
+        thumb_verify_until: Option<Instant>,
+        last_thumb_check_at: Option<Instant>,
         cached_duration: f64,
         last_position: f64,
         last_raw_pos: f64,
@@ -271,6 +276,11 @@ mod imp {
                 cached_artist: String::new(),
                 cached_album: String::new(),
                 cached_thumb_sig: 0,
+                cached_thumb_bytes_hash: 0,
+                prev_track_thumb_hash: 0,
+                prev_track_album: String::new(),
+                thumb_verify_until: None,
+                last_thumb_check_at: None,
                 cached_duration: -1.0,
                 last_position: 0.0,
                 last_raw_pos: 0.0,
@@ -299,6 +309,11 @@ mod imp {
             self.cached_artist.clear();
             self.cached_album.clear();
             self.cached_thumb_sig = 0;
+            self.cached_thumb_bytes_hash = 0;
+            self.prev_track_thumb_hash = 0;
+            self.prev_track_album.clear();
+            self.thumb_verify_until = None;
+            self.last_thumb_check_at = None;
             self.cached_duration = -1.0;
             self.last_position = 0.0;
             self.last_raw_pos = 0.0;
@@ -545,11 +560,20 @@ mod imp {
                 self.cached_duration >= 0.0 && (duration - self.cached_duration).abs() > 1.5;
             let pos_jumped_back = position + 3.0 < self.last_position;
             self.last_position = position;
+            let now_q = Instant::now();
+            let verifying_thumb = self.thumb_verify_until.is_some_and(|until| now_q < until);
+            let verify_expired = self.thumb_verify_until.is_some_and(|until| now_q >= until);
+            let due_thumb_recheck = verify_expired
+                || (verifying_thumb
+                    && self
+                        .last_thumb_check_at
+                        .is_none_or(|last| now_q.saturating_duration_since(last) >= std::time::Duration::from_millis(350)));
             let need_props = include_base64
                 || self.props_dirty.swap(false, Ordering::AcqRel)
                 || self.cached_title.is_empty()
                 || duration_changed
                 || pos_jumped_back
+                || due_thumb_recheck
                 || (self.cached_thumb_sig != 0 && caller_thumb_sig != Some(self.cached_thumb_sig));
 
             let mut thumbnail_raw = None;
@@ -560,7 +584,27 @@ mod imp {
                         let title = props.Title().map(|s| s.to_string_lossy()).unwrap_or_default();
                         let artist = props.Artist().map(|s| s.to_string_lossy()).unwrap_or_default();
                         let album = props.AlbumTitle().map(|s| s.to_string_lossy()).unwrap_or_default();
+                        let track_meta_changed = !self.cached_title.is_empty()
+                            && (title != self.cached_title
+                                || artist != self.cached_artist
+                                || album != self.cached_album);
+                        if track_meta_changed {
+                            // Remember previous track's actual cover bytes hash so Apple Music
+                            // returning a stale previous-track Thumbnail() right after track
+                            // change is rejected instead of locked onto the new song.
+                            if self.cached_thumb_bytes_hash != 0 {
+                                self.prev_track_thumb_hash = self.cached_thumb_bytes_hash;
+                            }
+                            self.prev_track_album = self.cached_album.clone();
+                            self.cached_thumb_bytes_hash = 0;
+                            self.cached_thumb_sig = 0;
+                            self.thumb_verify_until = Some(now_q + std::time::Duration::from_secs(6));
+                            self.last_thumb_check_at = None;
+                        }
+                        let verifying_now = self.thumb_verify_until.is_some_and(|until| now_q < until);
                         let same_meta = !include_base64
+                            && !track_meta_changed
+                            && !verifying_now
                             && !title.is_empty()
                             && title == self.cached_title
                             && artist == self.cached_artist
@@ -568,16 +612,13 @@ mod imp {
                             && self.cached_thumb_sig != 0
                             && caller_thumb_sig == Some(self.cached_thumb_sig);
                         if !same_meta {
-                            let mut thumb_size = 0u64;
+                            self.last_thumb_check_at = Some(now_q);
+                            let mut read_bytes: Option<Vec<u8>> = None;
                             if let Ok(thumb_ref) = props.Thumbnail() {
                                 if let Ok(stream_op) = thumb_ref.OpenReadAsync() {
                                     if let Ok(stream) = stream_op.get() {
                                         let size = stream.Size().unwrap_or(0);
-                                        thumb_size = size;
-                                        let sig_now = hash_sig(&title, &artist, thumb_size);
-                                        let need_bytes =
-                                            include_base64 || caller_thumb_sig != Some(sig_now);
-                                        if need_bytes && size > 0 && size <= 512 * 1024 {
+                                        if size > 0 && size <= 512 * 1024 {
                                             mime = stream
                                                 .ContentType()
                                                 .ok()
@@ -593,7 +634,7 @@ mod imp {
                                                         if let Ok(loaded) = load_op.get() {
                                                             let mut buf = vec![0u8; loaded as usize];
                                                             if reader.ReadBytes(&mut buf).is_ok() {
-                                                                thumbnail_raw = Some(buf);
+                                                                read_bytes = Some(buf);
                                                             }
                                                         }
                                                     }
@@ -603,11 +644,59 @@ mod imp {
                                     }
                                 }
                             }
+                            let bytes_hash = read_bytes.as_deref().map(super::hash_thumb_bytes).unwrap_or(0);
+                            let allow_stale_fallback = !verifying_now;
+                            let decision = super::decide_track_thumbnail(
+                                bytes_hash,
+                                self.prev_track_thumb_hash,
+                                &album,
+                                &self.prev_track_album,
+                                self.cached_thumb_bytes_hash,
+                                allow_stale_fallback,
+                            );
+                            match decision {
+                                super::ThumbDecision::AcceptNew => {
+                                    let sig_now = hash_sig(&title, &artist, bytes_hash);
+                                    if include_base64 || caller_thumb_sig != Some(sig_now) {
+                                        thumbnail_raw = read_bytes;
+                                    }
+                                    self.cached_thumb_bytes_hash = bytes_hash;
+                                    self.cached_thumb_sig = sig_now;
+                                    // If we got a genuinely fresh cover different from previous track,
+                                    // shorten verification window (keep 2s in case player swaps placeholder).
+                                    if bytes_hash != 0
+                                        && bytes_hash != self.prev_track_thumb_hash
+                                        && verifying_now
+                                    {
+                                        self.thumb_verify_until = Some(now_q + std::time::Duration::from_secs(2));
+                                    } else if allow_stale_fallback {
+                                        self.thumb_verify_until = None;
+                                    }
+                                }
+                                super::ThumbDecision::KeepUnchanged => {
+                                    let sig_now = hash_sig(&title, &artist, bytes_hash);
+                                    if include_base64 {
+                                        thumbnail_raw = read_bytes;
+                                    }
+                                    self.cached_thumb_sig = sig_now;
+                                    if allow_stale_fallback {
+                                        self.thumb_verify_until = None;
+                                    }
+                                }
+                                super::ThumbDecision::RejectStaleWait => {
+                                    // Leave thumbnail empty until player finishes updating cover bytes
+                                    thumbnail_raw = None;
+                                    mime = None;
+                                    self.cached_thumb_sig = 0;
+                                    self.cached_thumb_bytes_hash = 0;
+                                    if allow_stale_fallback {
+                                        self.thumb_verify_until = None;
+                                    }
+                                }
+                            }
                             self.cached_title = title;
                             self.cached_artist = artist;
                             self.cached_album = album;
-                            self.cached_thumb_sig =
-                                hash_sig(&self.cached_title, &self.cached_artist, thumb_size);
                         }
                     }
                 }
@@ -738,6 +827,52 @@ mod imp {
             });
         }
         out
+    }
+}
+
+pub(crate) fn hash_thumb_bytes(bytes: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for &b in bytes {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    if h == 0 { 1 } else { h }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ThumbDecision {
+    AcceptNew,
+    KeepUnchanged,
+    RejectStaleWait,
+}
+
+/// Decides whether a thumbnail read right after a track change is fresh or stale
+/// previous-track artwork (common on Apple Music for Windows SMTC).
+pub(crate) fn decide_track_thumbnail(
+    bytes_hash: u64,
+    prev_track_thumb_hash: u64,
+    album: &str,
+    prev_album: &str,
+    cached_thumb_bytes_hash: u64,
+    allow_stale_fallback: bool,
+) -> ThumbDecision {
+    if bytes_hash == 0 {
+        return ThumbDecision::RejectStaleWait;
+    }
+    let same_album = !album.trim().is_empty()
+        && !prev_album.trim().is_empty()
+        && album.trim().eq_ignore_ascii_case(prev_album.trim());
+    if prev_track_thumb_hash != 0
+        && bytes_hash == prev_track_thumb_hash
+        && !same_album
+        && !allow_stale_fallback
+    {
+        return ThumbDecision::RejectStaleWait;
+    }
+    if cached_thumb_bytes_hash != 0 && bytes_hash == cached_thumb_bytes_hash {
+        ThumbDecision::KeepUnchanged
+    } else {
+        ThumbDecision::AcceptNew
     }
 }
 
@@ -929,6 +1064,45 @@ mod tests {
         assert!(
             (pos - 42.02).abs() < 0.1,
             "resuming with stale pause ticks must not jump forward by 15s, got {pos:.2}s"
+        );
+    }
+
+    #[test]
+    fn apple_music_stale_previous_cover_rejected_until_fresh_bytes_arrive() {
+        let h_perunggu = hash_thumb_bytes(b"perunggu-memorandum-cover");
+        let h_raim = hash_thumb_bytes(b"raim-laode-iqro-cover");
+        assert_ne!(h_perunggu, h_raim);
+
+        // 1. Track switched Perunggu ("Memorandum") -> Raim Laode ("iqro'"),
+        //    but Apple Music SMTC still returns Perunggu's cover bytes!
+        assert_eq!(
+            decide_track_thumbnail(h_perunggu, h_perunggu, "iqro'", "Memorandum", 0, false),
+            ThumbDecision::RejectStaleWait
+        );
+        // 2. 400ms later Apple Music delivers Raim Laode's real cover bytes.
+        assert_eq!(
+            decide_track_thumbnail(h_raim, h_perunggu, "iqro'", "Memorandum", 0, false),
+            ThumbDecision::AcceptNew
+        );
+        // 3. Subsequent poll with same Raim Laode bytes keeps cover unchanged.
+        assert_eq!(
+            decide_track_thumbnail(h_raim, h_perunggu, "iqro'", "Memorandum", h_raim, false),
+            ThumbDecision::KeepUnchanged
+        );
+        // 4. Two consecutive tracks from the SAME album keep artwork immediately.
+        assert_eq!(
+            decide_track_thumbnail(h_perunggu, h_perunggu, "Memorandum", "Memorandum", 0, false),
+            ThumbDecision::AcceptNew
+        );
+        // 5. After timeout fallback expires, accept cover even if bytes match (compilation/single).
+        assert_eq!(
+            decide_track_thumbnail(h_perunggu, h_perunggu, "iqro'", "Memorandum", 0, true),
+            ThumbDecision::AcceptNew
+        );
+        // 6. Empty stream never commits cover.
+        assert_eq!(
+            decide_track_thumbnail(0, h_perunggu, "iqro'", "Memorandum", 0, true),
+            ThumbDecision::RejectStaleWait
         );
     }
 }
