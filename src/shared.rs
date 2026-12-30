@@ -302,20 +302,42 @@ pub fn clear_all_notes(app: &App) {
     let _ = persist_notes(&app.directory, &lib.notes);
 }
 
-pub fn persist_notes(directory: &Path, notes: &[Note]) -> std::io::Result<()> {
-    let tmp = directory.join("notes.next");
-    let data = serde_json::to_vec(notes).unwrap_or_default();
+fn atomic_write_json(directory: &Path, filename: &str, data: &[u8]) -> std::io::Result<()> {
+    std::fs::create_dir_all(directory)?;
+    let tmp = directory.join(format!("{filename}.{}.tmp", Uuid::new_v4().simple()));
     std::fs::write(&tmp, data)?;
-    std::fs::rename(tmp, directory.join("notes.json"))?;
-    Ok(())
+    let dst = directory.join(filename);
+    let mut last_err = None;
+    for _ in 0..4 {
+        match std::fs::rename(&tmp, &dst) {
+            Ok(()) => return Ok(()),
+            Err(e) => {
+                last_err = Some(e);
+                std::thread::sleep(std::time::Duration::from_millis(15));
+            }
+        }
+    }
+    let _ = std::fs::remove_file(&tmp);
+    Err(last_err.unwrap_or_else(|| std::io::Error::other("rename failed")))
+}
+
+pub fn persist_notes(directory: &Path, notes: &[Note]) -> std::io::Result<()> {
+    let data = serde_json::to_vec(notes).map_err(std::io::Error::other)?;
+    atomic_write_json(directory, "notes.json", &data)
 }
 
 pub fn persist_library(directory: &Path, files: &[Entry]) -> std::io::Result<()> {
-    let tmp = directory.join("library.next");
-    let data = serde_json::to_vec(files).unwrap_or_default();
-    std::fs::write(&tmp, data)?;
-    std::fs::rename(tmp, directory.join("library.json"))?;
-    Ok(())
+    let data = serde_json::to_vec(files).map_err(std::io::Error::other)?;
+    atomic_write_json(directory, "library.json", &data)
+}
+
+fn is_windows_reserved_stem(stem: &str) -> bool {
+    matches!(
+        stem.to_ascii_uppercase().as_str(),
+        "CON" | "PRN" | "AUX" | "NUL"
+            | "COM1" | "COM2" | "COM3" | "COM4" | "COM5" | "COM6" | "COM7" | "COM8" | "COM9"
+            | "LPT1" | "LPT2" | "LPT3" | "LPT4" | "LPT5" | "LPT6" | "LPT7" | "LPT8" | "LPT9"
+    )
 }
 
 fn sanitize_stash_filename(name: &str) -> String {
@@ -330,7 +352,11 @@ fn sanitize_stash_filename(name: &str) -> String {
     }
     let clean = out.trim_matches([' ', '.']);
     if clean.is_empty() {
-        "file.bin".to_string()
+        return "file.bin".to_string();
+    }
+    let stem = clean.split('.').next().unwrap_or(clean);
+    if is_windows_reserved_stem(stem) {
+        format!("_{clean}")
     } else {
         clean.to_string()
     }
@@ -363,7 +389,16 @@ pub fn remove_stored_file(directory: &Path, id: &str) {
     let _ = std::fs::remove_dir_all(directory.join("stash").join(id));
 }
 
+pub const MAX_LOCAL_FILE_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+
 pub fn add_local_file(app: &App, src_path: &Path, auto_share: bool) -> Result<Entry, String> {
+    let meta = std::fs::metadata(src_path).map_err(|e| e.to_string())?;
+    if !meta.is_file() {
+        return Err("Source path is not a regular file".to_string());
+    }
+    if meta.len() > MAX_LOCAL_FILE_BYTES {
+        return Err("File exceeds 4 GB transfer limit".to_string());
+    }
     let name = src_path
         .file_name()
         .and_then(|n| n.to_str())

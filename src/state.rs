@@ -44,6 +44,8 @@ pub struct UiConfig {
     pub show_sys_pill: bool,
     #[serde(alias = "Onboarded")]
     pub onboarded: bool,
+    #[serde(default)]
+    pub last_seen_version: String,
     #[serde(alias = "FocusMinutes")]
     pub focus_minutes: i32,
     #[serde(alias = "WaterMinutes")]
@@ -78,16 +80,56 @@ pub struct UiConfig {
     pub show_downloads_pill: bool,
     #[serde(alias = "LyricsTranslate", default)]
     pub lyrics_translate: bool,
+    #[serde(default = "default_true")]
+    pub lyric_karaoke: bool,
     #[serde(alias = "LyricGlobalOffset", default)]
     pub lyric_global_offset: f64,
     #[serde(alias = "SnoozedUpdateUntil", default)]
     pub snoozed_update_until: u64,
+    #[serde(alias = "GlassTheme", default = "default_glass_theme")]
+    pub glass_theme: String,
+    #[serde(default = "default_ai_provider")]
+    pub ai_provider: String,
+    #[serde(default)]
+    pub ai_api_key: String,
+    #[serde(default)]
+    pub ai_model: String,
     #[serde(alias = "Todos")]
     pub todos: Vec<TodoItem>,
 }
 
 fn default_monitor_mode() -> String {
     "primary".into()
+}
+
+fn default_glass_theme() -> String {
+    "obsidian".into()
+}
+
+fn default_ai_provider() -> String {
+    "gemini".into()
+}
+
+pub const GLASS_THEMES: [&str; 4] = [
+    "obsidian",
+    "ambient",
+    "midnight",
+    "aurora",
+];
+
+pub fn normalize_glass_theme(raw: &str) -> &'static str {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "ambient" | "album" | "adaptive" | "dynamic" => "ambient",
+        "midnight" | "lunar" | "ocean" | "moon" | "blue" => "midnight",
+        "aurora" | "prism" | "glass" | "smoked" | "teal" | "eclipse" => "aurora",
+        _ => "obsidian",
+    }
+}
+
+pub fn next_glass_theme(current: &str) -> &'static str {
+    let cur = normalize_glass_theme(current);
+    let idx = GLASS_THEMES.iter().position(|&t| t == cur).unwrap_or(0);
+    GLASS_THEMES[(idx + 1) % GLASS_THEMES.len()]
 }
 
 fn default_true() -> bool {
@@ -108,6 +150,7 @@ impl Default for UiConfig {
             hud_osd: true,
             show_sys_pill: false,
             onboarded: false,
+            last_seen_version: String::new(),
             focus_minutes: 25,
             water_minutes: 0,
             eye_minutes: 0,
@@ -125,8 +168,13 @@ impl Default for UiConfig {
             clock_show_date: false,
             show_downloads_pill: true,
             lyrics_translate: false,
+            lyric_karaoke: true,
             lyric_global_offset: 0.0,
             snoozed_update_until: 0,
+            glass_theme: default_glass_theme(),
+            ai_provider: default_ai_provider(),
+            ai_api_key: String::new(),
+            ai_model: String::new(),
             todos: Vec::new(),
         }
     }
@@ -151,11 +199,22 @@ impl UiConfig {
 
     pub fn save(&self, dir: &Path) -> std::io::Result<()> {
         std::fs::create_dir_all(dir)?;
-        let tmp = dir.join("lunare-ui.next");
-        let data = serde_json::to_vec_pretty(self).unwrap_or_default();
+        let tmp = dir.join(format!("lunare-ui.{}.next", uuid::Uuid::new_v4().simple()));
+        let data = serde_json::to_vec_pretty(self).map_err(std::io::Error::other)?;
         std::fs::write(&tmp, data)?;
-        std::fs::rename(tmp, dir.join("lunare-ui.json"))?;
-        Ok(())
+        let dst = dir.join("lunare-ui.json");
+        let mut last_err = None;
+        for _ in 0..3 {
+            match std::fs::rename(&tmp, &dst) {
+                Ok(()) => return Ok(()),
+                Err(e) => {
+                    last_err = Some(e);
+                    std::thread::sleep(std::time::Duration::from_millis(15));
+                }
+            }
+        }
+        let _ = std::fs::remove_file(&tmp);
+        Err(last_err.unwrap_or_else(|| std::io::Error::other("rename failed")))
     }
 
     pub fn normalize(&mut self) {
@@ -163,6 +222,9 @@ impl UiConfig {
             self.language = "id".into();
         }
         self.focus_minutes = self.focus_minutes.clamp(1, 180);
+        if !self.lyric_global_offset.is_finite() {
+            self.lyric_global_offset = 0.0;
+        }
         self.lyric_global_offset = self.lyric_global_offset.clamp(-5.0, 5.0);
         self.water_minutes = self.water_minutes.clamp(0, 1440);
         self.eye_minutes = self.eye_minutes.clamp(0, 1440);
@@ -170,7 +232,11 @@ impl UiConfig {
             self.city = "jakarta".into();
         }
         let repo_trim = self.update_repo.trim();
-        if repo_trim.is_empty() || repo_trim.eq_ignore_ascii_case("fibzzyy/lunare-dynamic-island") {
+        let valid_repo = repo_trim.split('/').count() == 2
+            && repo_trim
+                .split('/')
+                .all(|seg| !seg.is_empty() && seg.len() <= 64 && seg.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.')));
+        if !valid_repo || repo_trim.eq_ignore_ascii_case("fibzzyy/lunare-dynamic-island") {
             self.update_repo = DEFAULT_UPDATE_REPO.into();
         }
         let mm = self.monitor_mode.trim().to_ascii_lowercase();
@@ -178,6 +244,7 @@ impl UiConfig {
             || mm == "cursor"
             || mm.parse::<usize>().is_ok_and(|n| (1..=16).contains(&n));
         self.monitor_mode = if valid_mon { mm } else { default_monitor_mode() };
+        self.glass_theme = normalize_glass_theme(&self.glass_theme).into();
         for todo in &mut self.todos {
             if let Some(d) = &todo.day {
                 if d.len() > 10 && d.is_char_boundary(10) && d.contains('T') {
@@ -191,6 +258,16 @@ impl UiConfig {
 
     pub fn is_en(&self) -> bool {
         self.language == "en"
+    }
+
+    /// Returns a copy safe for JSON export or HTTP API responses with all local secrets stripped.
+    pub fn export_sanitized(&self) -> Self {
+        let mut out = self.clone();
+        out.ai_api_key.clear();
+        out.saved_pairing_key.clear();
+        out.saved_direct_ssid.clear();
+        out.saved_direct_pass.clear();
+        out
     }
 
     pub fn ensure_saved_pairing_key(&mut self, dir: &Path) -> String {
@@ -255,6 +332,8 @@ pub fn civil_from_days(z: i64) -> (i32, u32, u32) {
 }
 
 pub fn days_from_civil(y: i32, m: u32, d: u32) -> i64 {
+    let m = m.clamp(1, 12);
+    let d = d.clamp(1, 31);
     let y = y as i64 - if m <= 2 { 1 } else { 0 };
     let era = if y >= 0 { y } else { y - 399 } / 400;
     let yoe = (y - era * 400) as u64;
@@ -394,9 +473,47 @@ pub fn compute_prayer_schedule(city_key: &str, utc: LocalTime, en: bool) -> Pray
 }
 
 #[derive(Clone, Debug)]
+pub struct LyricWord {
+    pub start: f64,
+    pub end: f64,
+    pub char_start: usize,
+    pub char_end: usize,
+}
+
+#[derive(Clone, Debug)]
 pub struct LyricLine {
     pub seconds: f64,
     pub text: String,
+    pub words: Vec<LyricWord>,
+}
+
+impl LyricLine {
+    /// Returns exact 0.0..=1.0 character-proportional karaoke progress.
+    /// Uses true millisecond word timestamps (NetEase YRC / Enhanced LRC) when available,
+    /// falling back to smooth line-duration interpolation for plain LRC.
+    pub fn karaoke_progress(&self, t: f64, next_start: f64) -> f32 {
+        if !self.words.is_empty() {
+            let total_chars = self.words.last().map(|w| w.char_end).unwrap_or(1).max(1) as f64;
+            if t <= self.words[0].start {
+                return 0.0;
+            }
+            for w in &self.words {
+                if t < w.start {
+                    return (w.char_start as f64 / total_chars).clamp(0.0, 1.0) as f32;
+                }
+                if t <= w.end {
+                    let span = (w.end - w.start).max(0.04);
+                    let frac = ((t - w.start) / span).clamp(0.0, 1.0);
+                    let pos = w.char_start as f64 + (w.char_end - w.char_start) as f64 * frac;
+                    return (pos / total_chars).clamp(0.0, 1.0) as f32;
+                }
+            }
+            return 1.0;
+        }
+        let dur = (next_start - self.seconds).clamp(0.75, 12.0);
+        let sweep_dur = (dur * 0.88).clamp(0.65, 9.5);
+        ((t - self.seconds) / sweep_dur).clamp(0.0, 1.0) as f32
+    }
 }
 
 fn strip_enhanced_lrc_tags(raw: &str) -> String {
@@ -426,11 +543,107 @@ fn strip_enhanced_lrc_tags(raw: &str) -> String {
     out.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+/// Helper: find the byte index of the next NetEase YRC word tag `(digits,digits,...)` in `s`.
+fn find_next_yrc_tag(s: &str) -> Option<usize> {
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'(' {
+            if let Some(rel_close) = s[i + 1..].find(')') {
+                let inner = &s[i + 1..i + 1 + rel_close];
+                let mut parts = inner.split(',');
+                let p1 = parts.next().map(|v| !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit())).unwrap_or(false);
+                let p2 = parts.next().map(|v| !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit())).unwrap_or(false);
+                if p1 && p2 {
+                    return Some(i);
+                }
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Parse NetEase YRC word-by-word karaoke format:
+/// `[line_start_ms,line_dur_ms](word_start_ms,word_dur_ms,0)word...`
+pub fn parse_yrc(raw: &str) -> Vec<LyricLine> {
+    let mut out = Vec::new();
+    for line in raw.trim_start_matches('\u{FEFF}').lines() {
+        let s = line.trim();
+        let Some(after_open) = s.strip_prefix('[') else {
+            continue;
+        };
+        let Some(close) = after_open.find(']') else {
+            continue;
+        };
+        let header = &after_open[..close];
+        let Some((ms_s, dur_s)) = header.split_once(',') else {
+            continue;
+        };
+        let (Ok(line_ms), Ok(_line_dur)) = (ms_s.trim().parse::<f64>(), dur_s.trim().parse::<f64>()) else {
+            continue;
+        };
+        let mut rest = &after_open[close + 1..];
+        let mut full_text = String::new();
+        let mut words: Vec<LyricWord> = Vec::new();
+        let mut char_idx = 0usize;
+
+        while let Some(paren_open) = find_next_yrc_tag(rest) {
+            let after_p = &rest[paren_open + 1..];
+            let Some(paren_close) = after_p.find(')') else {
+                break;
+            };
+            let meta = &after_p[..paren_close];
+            let mut parts = meta.split(',');
+            let w_start = parts.next().and_then(|v| v.trim().parse::<f64>().ok());
+            let w_dur = parts.next().and_then(|v| v.trim().parse::<f64>().ok());
+            let after_meta = &after_p[paren_close + 1..];
+            let next_p = find_next_yrc_tag(after_meta).unwrap_or(after_meta.len());
+            let seg = &after_meta[..next_p];
+            rest = &after_meta[next_p..];
+
+            if let (Some(ws), Some(wd)) = (w_start, w_dur) {
+                let seg_chars = seg.chars().count();
+                if seg_chars > 0 {
+                    let start_sec = (ws / 1000.0).max(0.0);
+                    let end_sec = ((ws + wd.max(20.0)) / 1000.0).max(start_sec + 0.02);
+                    words.push(LyricWord {
+                        start: start_sec,
+                        end: end_sec,
+                        char_start: char_idx,
+                        char_end: char_idx + seg_chars,
+                    });
+                    full_text.push_str(seg);
+                    char_idx += seg_chars;
+                }
+            }
+        }
+
+        let trimmed = full_text.trim().to_string();
+        if !trimmed.is_empty() {
+            out.push(LyricLine {
+                seconds: (line_ms / 1000.0).max(0.0),
+                text: trimmed,
+                words,
+            });
+        }
+    }
+    out.sort_by(|a, b| a.seconds.total_cmp(&b.seconds));
+    out
+}
+
 pub fn parse_lrc(raw: &str) -> Vec<LyricLine> {
+    // Auto-detect NetEase YRC word-by-word karaoke format
+    if raw.contains("](") {
+        let yrc_lines = parse_yrc(raw);
+        if !yrc_lines.is_empty() {
+            return yrc_lines;
+        }
+    }
     let mut out = Vec::new();
     let mut offset_ms = 0.0f64;
 
-    for line in raw.lines() {
+    for line in raw.trim_start_matches('\u{FEFF}').lines() {
         let mut rest = line.trim();
         let mut stamps = Vec::new();
         while let Some(after_open) = rest.strip_prefix('[') {
@@ -438,20 +651,22 @@ pub fn parse_lrc(raw: &str) -> Vec<LyricLine> {
                 break;
             };
             let tag = after_open[..close].trim();
-            if let Some(off_str) = tag
-                .strip_prefix("offset:")
-                .or_else(|| tag.strip_prefix("OFFSET:"))
-            {
-                if let Ok(ms) = off_str.trim().parse::<f64>() {
-                    offset_ms = ms;
+            if tag.len() >= 7 && tag[..7].eq_ignore_ascii_case("offset:") {
+                if let Ok(ms) = tag[7..].trim().parse::<f64>() {
+                    if ms.is_finite() {
+                        offset_ms = ms;
+                    }
                 }
             } else if let Some((min_s, sec_raw)) = tag.split_once(':') {
                 let sec_norm = sec_raw.replace(':', ".");
                 if let (Ok(m), Ok(s)) = (min_s.trim().parse::<f64>(), sec_norm.trim().parse::<f64>()) {
-                    stamps.push(m * 60.0 + s);
+                    let t = m * 60.0 + s;
+                    if t.is_finite() && t >= 0.0 {
+                        stamps.push(t);
+                    }
                 }
             }
-            rest = &after_open[close + 1..];
+            rest = after_open[close + 1..].trim_start();
         }
         let text = strip_enhanced_lrc_tags(rest);
         if !stamps.is_empty() {
@@ -459,6 +674,7 @@ pub fn parse_lrc(raw: &str) -> Vec<LyricLine> {
                 out.push(LyricLine {
                     seconds,
                     text: text.clone(),
+                    words: Vec::new(),
                 });
             }
         }
@@ -631,11 +847,22 @@ impl LyricSyncStore {
 
     pub fn save(&self, dir: &Path) -> std::io::Result<()> {
         std::fs::create_dir_all(dir)?;
-        let tmp = dir.join("lyric-sync.next");
-        let data = serde_json::to_vec_pretty(self).unwrap_or_default();
+        let tmp = dir.join(format!("lyric-sync.{}.tmp", uuid::Uuid::new_v4().simple()));
+        let data = serde_json::to_vec_pretty(self).map_err(std::io::Error::other)?;
         std::fs::write(&tmp, data)?;
-        std::fs::rename(tmp, dir.join("lyric-sync.json"))?;
-        Ok(())
+        let target = dir.join("lyric-sync.json");
+        let mut last_err = None;
+        for _ in 0..4 {
+            match std::fs::rename(&tmp, &target) {
+                Ok(()) => return Ok(()),
+                Err(e) => {
+                    last_err = Some(e);
+                    std::thread::sleep(std::time::Duration::from_millis(15));
+                }
+            }
+        }
+        let _ = std::fs::remove_file(&tmp);
+        Err(last_err.unwrap_or_else(|| std::io::Error::other("rename failed")))
     }
 
     pub fn normalize_key(title: &str, artist: &str) -> String {
@@ -652,6 +879,11 @@ impl LyricSyncStore {
     }
 
     pub fn set(&mut self, title: &str, artist: &str, offset: f64, candidate_idx: usize) {
+        let offset = if offset.is_finite() {
+            offset.clamp(-30.0, 30.0)
+        } else {
+            0.0
+        };
         let key = Self::normalize_key(title, artist);
         if offset.abs() < 0.01 && candidate_idx == 0 {
             self.entries.remove(&key);
@@ -749,6 +981,18 @@ mod tests {
     }
 
     #[test]
+    fn glass_theme_normalization_and_cycle() {
+        assert_eq!(next_glass_theme("obsidian"), "ambient");
+        assert_eq!(next_glass_theme("ambient"), "midnight");
+        assert_eq!(next_glass_theme("midnight"), "aurora");
+        assert_eq!(next_glass_theme("aurora"), "obsidian");
+        assert_eq!(normalize_glass_theme("unknown"), "obsidian");
+        assert_eq!(normalize_glass_theme("lunar"), "midnight");
+        assert_eq!(normalize_glass_theme("prism"), "aurora");
+        assert_eq!(normalize_glass_theme("adaptive"), "ambient");
+    }
+
+    #[test]
     fn lyric_sync_store_persists_per_track_offset_and_candidate() {
         let dir = std::env::temp_dir().join(format!("luna_sync_test_{}", uuid::Uuid::new_v4().simple()));
         let mut store = LyricSyncStore::default();
@@ -765,5 +1009,32 @@ mod tests {
         s2.set("Nights", "Frank Ocean", 0.0, 0);
         assert!(s2.get("Nights", "Frank Ocean").is_none());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parses_netease_yrc_word_by_word_and_tracks_held_notes() {
+        let yrc = concat!(
+            "{\"t\":0,\"c\":[{\"tx\":\"作词 : Jamie Miller\"}]}\n",
+            "[12000,4500](12000,400,0)I (12400,600,0)remem(13000,500,0)ber (13500,1500,0)the (15000,1500,0)day\n",
+            "[18000,3000](18000,1000,0)You (19000,1000,0)left (20000,1000,0)(oh)\n"
+        );
+        let lines = parse_lrc(yrc);
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0].text, "I remember the day");
+        assert_eq!(lines[1].text, "You left (oh)");
+        assert!((lines[0].seconds - 12.0).abs() < 0.001);
+        assert_eq!(lines[0].words.len(), 5);
+
+        // Before line starts -> 0.0
+        assert_eq!(lines[0].karaoke_progress(11.9, 18.0), 0.0);
+        // Right after "I " (2 chars out of 18 chars) at 12.4s
+        let p_after_i = lines[0].karaoke_progress(12.4, 18.0);
+        assert!((p_after_i - (2.0 / 18.0)).abs() < 0.02, "got {p_after_i}");
+        // Midpoint of held word "day" (starts at 15.0, dur 1.5s -> 15.75s = 50% of "day")
+        let p_mid_day = lines[0].karaoke_progress(15.75, 18.0);
+        let expected_mid_day = (15.0 + 1.5) / 18.0;
+        assert!((p_mid_day - expected_mid_day).abs() < 0.03, "got {p_mid_day} vs {expected_mid_day}");
+        // After last word finishes (16.5s) -> 1.0 even though next line isn't until 18.0s
+        assert_eq!(lines[0].karaoke_progress(16.6, 18.0), 1.0);
     }
 }

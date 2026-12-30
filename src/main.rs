@@ -1,8 +1,10 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 mod agent_bridge;
+mod ai_client;
 mod app_win;
 mod desktop;
+mod file_tools;
 mod island_ui;
 mod island_win;
 mod shared;
@@ -109,6 +111,29 @@ enum CliCommand {
         title: String,
         body: String,
     },
+    Timer {
+        action: String,
+        #[arg(short, long)]
+        minutes: Option<u16>,
+        #[arg(short = 'M', long)]
+        message: Option<String>,
+    },
+    Media {
+        action: String,
+        #[arg(short, long)]
+        volume: Option<u8>,
+    },
+    Todo {
+        action: String,
+        #[arg(short, long)]
+        title: Option<String>,
+        #[arg(short, long)]
+        index: Option<usize>,
+    },
+    Theme {
+        name: String,
+    },
+    Info,
 }
 
 pub type HttpError = (StatusCode, &'static str);
@@ -181,7 +206,9 @@ fn install_panic_hook(data_dir: PathBuf) {
             "[{:04}-{:02}-{:02} {:02}:{:02}:{:02}] v{APP_VERSION} panic at {loc}: {msg}\n",
             now.year, now.month, now.day, now.hour, now.minute, now.second
         );
-        if let Ok(mut f) = std::fs::OpenOptions::new()
+        if std::fs::metadata(&log_path).map(|m| m.len()).unwrap_or(0) > 256 * 1024 {
+            let _ = std::fs::write(&log_path, entry.as_bytes());
+        } else if let Ok(mut f) = std::fs::OpenOptions::new()
             .create(true)
             .append(true)
             .open(&log_path)
@@ -215,6 +242,16 @@ fn main() -> Result<(), Box<dyn Error>> {
     }
 
     if let Some(cmd) = args.command {
+        #[cfg(windows)]
+        {
+            unsafe extern "system" {
+                fn AttachConsole(dw_process_id: u32) -> i32;
+            }
+            const ATTACH_PARENT_PROCESS: u32 = 0xFFFF_FFFF;
+            unsafe {
+                let _ = AttachConsole(ATTACH_PARENT_PROCESS);
+            }
+        }
         let agent_cmd = match cmd {
             CliCommand::Send { path, message, open } => {
                 if !path.is_file() {
@@ -246,6 +283,103 @@ fn main() -> Result<(), Box<dyn Error>> {
                 }
             }
             CliCommand::Toast { title, body } => agent_bridge::AgentCommand::Toast { title, body },
+            CliCommand::Timer { action, minutes, message } => {
+                let req = serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "lunare_timer",
+                        "arguments": {
+                            "action": action,
+                            "minutes": minutes,
+                            "message": message,
+                        }
+                    }
+                });
+                if let Some(resp) = agent_bridge::handle_mcp_request(&data_dir, &req) {
+                    if let Some(txt) = resp["result"]["content"][0]["text"].as_str() {
+                        if resp["result"]["isError"] == true {
+                            return Err(txt.into());
+                        }
+                        println!("{txt}");
+                    }
+                }
+                return Ok(());
+            }
+            CliCommand::Media { action, volume } => {
+                let req = serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "lunare_media",
+                        "arguments": {
+                            "action": action,
+                            "volume": volume,
+                        }
+                    }
+                });
+                if let Some(resp) = agent_bridge::handle_mcp_request(&data_dir, &req) {
+                    if let Some(txt) = resp["result"]["content"][0]["text"].as_str() {
+                        if resp["result"]["isError"] == true {
+                            return Err(txt.into());
+                        }
+                        println!("{txt}");
+                    }
+                }
+                return Ok(());
+            }
+            CliCommand::Todo { action, title, index } => {
+                let res = agent_bridge::handle_todo_action(
+                    &data_dir,
+                    &serde_json::json!({
+                        "action": action,
+                        "title": title,
+                        "index": index,
+                    }),
+                )
+                .map_err(|e| std::io::Error::other(e))?;
+                println!("{res}");
+                return Ok(());
+            }
+            CliCommand::Theme { name } => {
+                let req = serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "lunare_theme",
+                        "arguments": { "theme": name }
+                    }
+                });
+                if let Some(resp) = agent_bridge::handle_mcp_request(&data_dir, &req) {
+                    if let Some(txt) = resp["result"]["content"][0]["text"].as_str() {
+                        if resp["result"]["isError"] == true {
+                            return Err(txt.into());
+                        }
+                        println!("{txt}");
+                    }
+                }
+                return Ok(());
+            }
+            CliCommand::Info => {
+                let req = serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "lunare_get_status",
+                        "arguments": { "include_todos": true }
+                    }
+                });
+                if let Some(resp) = agent_bridge::handle_mcp_request(&data_dir, &req) {
+                    if let Some(txt) = resp["result"]["content"][0]["text"].as_str() {
+                        println!("{txt}");
+                    }
+                }
+                return Ok(());
+            }
         };
         agent_bridge::enqueue_command(&data_dir, &agent_cmd)
             .map_err(|e| std::io::Error::other(e))?;
@@ -501,7 +635,7 @@ async fn metrics(State(app): State<Shared>) -> impl IntoResponse {
 }
 
 async fn get_config(State(app): State<Shared>) -> impl IntoResponse {
-    let cfg = app.config.lock().unwrap().clone();
+    let cfg = app.config.lock().unwrap().export_sanitized();
     Json(cfg)
 }
 
@@ -512,6 +646,20 @@ async fn save_config(
     incoming.normalize();
     {
         let mut guard = app.config.lock().unwrap();
+        // Preserve local secrets and official update_repo when not explicitly provided
+        if incoming.ai_api_key.trim().is_empty() {
+            incoming.ai_api_key = guard.ai_api_key.clone();
+        }
+        if incoming.saved_pairing_key.trim().is_empty() {
+            incoming.saved_pairing_key = guard.saved_pairing_key.clone();
+        }
+        if incoming.saved_direct_ssid.trim().is_empty() {
+            incoming.saved_direct_ssid = guard.saved_direct_ssid.clone();
+        }
+        if incoming.saved_direct_pass.trim().is_empty() {
+            incoming.saved_direct_pass = guard.saved_direct_pass.clone();
+        }
+        incoming.update_repo = guard.update_repo.clone();
         *guard = incoming.clone();
     }
     incoming.save(&app.directory).map_err(|_| IO_ERROR)?;
@@ -570,7 +718,7 @@ async fn phone_redirect(
     RoutePath(key): RoutePath<String>,
 ) -> Result<axum::response::Redirect, HttpError> {
     authorize(&app, &key)?;
-    Ok(axum::response::Redirect::permanent(&format!("/{key}/")))
+    Ok(axum::response::Redirect::temporary(&format!("/{key}/")))
 }
 
 async fn phone_page(
@@ -797,6 +945,7 @@ async fn remove_file(
         library.files = files;
     }
     let _ = fs::remove_file(app.directory.join("files").join(id.to_string())).await;
+    let _ = fs::remove_dir_all(app.directory.join("stash").join(id.to_string())).await;
     Ok(StatusCode::NO_CONTENT)
 }
 

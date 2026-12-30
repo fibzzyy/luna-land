@@ -2,8 +2,9 @@ Unicode true
 !include "MUI2.nsh"
 
 Name "Luna Land"
-OutFile "..\target\release\Luna-Land-0.4.1-x64-Setup.exe"
+OutFile "..\target\release\Luna-Land-0.5.0-x64-Setup.exe"
 InstallDir "$LOCALAPPDATA\Programs\Luna Land"
+InstallDirRegKey HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\LunaLand" "InstallLocation"
 RequestExecutionLevel user
 SetCompressor /SOLID lzma
 
@@ -54,7 +55,8 @@ Section "Install"
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "LunaLand" '"$INSTDIR\Luna Land.exe" --background'
 
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\LunaLand" "DisplayName" "Luna Land"
-  WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\LunaLand" "DisplayVersion" "0.4.1"
+  WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\LunaLand" "InstallLocation" "$INSTDIR"
+  WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\LunaLand" "DisplayVersion" "0.5.0"
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\LunaLand" "Publisher" "Lunare"
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\LunaLand" "DisplayIcon" "$INSTDIR\luna-land.ico"
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\LunaLand" "UninstallString" '"$INSTDIR\Uninstall.exe"'
@@ -69,10 +71,13 @@ Section "Uninstall"
   Sleep 300
 
   DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "LunaLand"
+  DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run" "LunaLand"
   DeleteRegKey HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\LunaLand"
   Delete "$SMPROGRAMS\Luna Land.lnk"
   Delete "$DESKTOP\Luna Land.lnk"
   Delete "$INSTDIR\Luna Land.exe"
+  Delete "$INSTDIR\Luna Land.exe.old"
+  Delete "$INSTDIR\Luna Land.old.exe"
   Delete "$INSTDIR\luna-land.ico"
   Delete "$INSTDIR\lunare.ico"
   Delete "$INSTDIR\Uninstall.exe"

@@ -67,6 +67,7 @@ pub struct MediaClock {
     pub base_at: Instant,
     pub playing: bool,
     pub rate: f64,
+    pub seek_hold_until: Option<Instant>,
 }
 
 impl Default for MediaClock {
@@ -77,6 +78,7 @@ impl Default for MediaClock {
             base_at: Instant::now(),
             playing: false,
             rate: 1.0,
+            seek_hold_until: None,
         }
     }
 }
@@ -107,6 +109,17 @@ impl MediaClock {
         self.base_at = now;
         self.playing = false;
         self.rate = 1.0;
+        self.seek_hold_until = None;
+    }
+
+    /// Immediately jump the local playhead when the user scrubs the music bar.
+    /// Holds against stale in-flight SMTC polls for 700ms so the bar never snaps back.
+    pub fn jump_to(&mut self, sec: f64, now: Instant) {
+        if sec.is_finite() {
+            self.base_pos = sec.max(0.0);
+            self.base_at = now;
+            self.seek_hold_until = Some(now + std::time::Duration::from_millis(700));
+        }
     }
 
     /// Apply a new SMTC snapshot. Returns `true` if the playhead was re-anchored (seek/pause/resume/drift).
@@ -130,7 +143,6 @@ impl MediaClock {
         // 2) On pause -> resume, players often resend stale (Position, LastUpdatedTime) or nudge position
         //    by a few ms while keeping the old pre-pause LastUpdatedTime. Never extrapolate pause duration.
         let fresh = timeline_changed;
-        self.last_timeline_key = timeline_key;
 
         let cur_raw = if track_changed {
             0.0
@@ -178,6 +190,16 @@ impl MediaClock {
             || snap.playing != self.playing
             || (safe_rate - self.rate).abs() > 0.01;
         let drifted = fresh && (reported_pos - cur_raw).abs() > Self::TOLERANCE_SEC;
+        let hold_active = self.seek_hold_until.is_some_and(|u| now < u);
+        if hold_active && !track_changed && (reported_pos - cur_raw).abs() > 1.5 {
+            self.playing = snap.playing;
+            self.rate = safe_rate;
+            return false;
+        }
+        self.last_timeline_key = timeline_key;
+        if !hold_active || (reported_pos - cur_raw).abs() <= 1.5 {
+            self.seek_hold_until = None;
+        }
 
         if state_changed || drifted {
             self.base_pos = reported_pos;
@@ -252,6 +274,7 @@ mod imp {
         prev_track_thumb_hash: u64,
         prev_track_album: String,
         thumb_verify_until: Option<Instant>,
+        empty_thumb_retry_until: Option<Instant>,
         last_thumb_check_at: Option<Instant>,
         cached_duration: f64,
         last_position: f64,
@@ -280,6 +303,7 @@ mod imp {
                 prev_track_thumb_hash: 0,
                 prev_track_album: String::new(),
                 thumb_verify_until: None,
+                empty_thumb_retry_until: None,
                 last_thumb_check_at: None,
                 cached_duration: -1.0,
                 last_position: 0.0,
@@ -313,6 +337,7 @@ mod imp {
             self.prev_track_thumb_hash = 0;
             self.prev_track_album.clear();
             self.thumb_verify_until = None;
+            self.empty_thumb_retry_until = None;
             self.last_thumb_check_at = None;
             self.cached_duration = -1.0;
             self.last_position = 0.0;
@@ -432,10 +457,8 @@ mod imp {
                     .SourceAppUserModelId()
                     .map(|s| s.to_string_lossy())
                     .unwrap_or_default();
-                let same_app = self.session.is_some()
-                    && !chosen_app.is_empty()
-                    && chosen_app.eq_ignore_ascii_case(&self.cached_app);
-                if !same_app {
+                let same_sess = self.session.as_ref() == Some(&chosen);
+                if !same_sess {
                     self.detach_session();
                     let pd = self.props_dirty.clone();
                     let handler = TypedEventHandler::<
@@ -496,11 +519,41 @@ mod imp {
                 return MediaSnapshot::default();
             };
 
-            let playing = playback_info
+            let mut playing = playback_info
                 .as_ref()
                 .and_then(|p| p.PlaybackStatus().ok())
                 .map(|s| s == GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing)
                 .unwrap_or(false);
+
+            // Multi-browser / multi-player fix: if the currently attached session is NOT playing,
+            // check if another registered SMTC session (e.g. a newly playing browser tab) is actively
+            // Playing even when Windows didn't fire CurrentSessionChanged / SessionsChanged.
+            let mut session = session;
+            let mut playback_info = playback_info;
+            if !playing {
+                if let Some(mgr) = self.manager.as_ref() {
+                    if let Some(better) = Self::choose_best_session(mgr) {
+                        let better_playing = better
+                            .GetPlaybackInfo()
+                            .ok()
+                            .and_then(|p| p.PlaybackStatus().ok())
+                            .map(|st| st == GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing)
+                            .unwrap_or(false);
+                        if better_playing && self.session.as_ref() != Some(&better) {
+                            self.session_dirty.store(true, Ordering::Release);
+                            if let Some(switched) = self.ensure_session() {
+                                playback_info = switched.GetPlaybackInfo().ok();
+                                playing = playback_info
+                                    .as_ref()
+                                    .and_then(|p| p.PlaybackStatus().ok())
+                                    .map(|s| s == GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing)
+                                    .unwrap_or(false);
+                                session = switched;
+                            }
+                        }
+                    }
+                }
+            }
             let playback_rate = playback_info
                 .as_ref()
                 .and_then(|p| p.PlaybackRate().ok())
@@ -563,11 +616,17 @@ mod imp {
             let now_q = Instant::now();
             let verifying_thumb = self.thumb_verify_until.is_some_and(|until| now_q < until);
             let verify_expired = self.thumb_verify_until.is_some_and(|until| now_q >= until);
+            let empty_retrying = self.cached_thumb_bytes_hash == 0
+                && self.empty_thumb_retry_until.is_some_and(|until| now_q < until);
             let due_thumb_recheck = verify_expired
                 || (verifying_thumb
                     && self
                         .last_thumb_check_at
-                        .is_none_or(|last| now_q.saturating_duration_since(last) >= std::time::Duration::from_millis(350)));
+                        .is_none_or(|last| now_q.saturating_duration_since(last) >= std::time::Duration::from_millis(350)))
+                || (empty_retrying
+                    && self
+                        .last_thumb_check_at
+                        .is_none_or(|last| now_q.saturating_duration_since(last) >= std::time::Duration::from_millis(2500)));
             let need_props = include_base64
                 || self.props_dirty.swap(false, Ordering::AcqRel)
                 || self.cached_title.is_empty()
@@ -594,12 +653,16 @@ mod imp {
                             // change is rejected instead of locked onto the new song.
                             if self.cached_thumb_bytes_hash != 0 {
                                 self.prev_track_thumb_hash = self.cached_thumb_bytes_hash;
+                                self.prev_track_album = self.cached_album.clone();
                             }
-                            self.prev_track_album = self.cached_album.clone();
                             self.cached_thumb_bytes_hash = 0;
                             self.cached_thumb_sig = 0;
                             self.thumb_verify_until = Some(now_q + std::time::Duration::from_secs(6));
+                            self.empty_thumb_retry_until = Some(now_q + std::time::Duration::from_secs(30));
                             self.last_thumb_check_at = None;
+                        }
+                        if self.empty_thumb_retry_until.is_some_and(|until| now_q >= until) {
+                            self.empty_thumb_retry_until = None;
                         }
                         let verifying_now = self.thumb_verify_until.is_some_and(|until| now_q < until);
                         let same_meta = !include_base64
@@ -618,7 +681,7 @@ mod imp {
                                 if let Ok(stream_op) = thumb_ref.OpenReadAsync() {
                                     if let Ok(stream) = stream_op.get() {
                                         let size = stream.Size().unwrap_or(0);
-                                        if size > 0 && size <= 512 * 1024 {
+                                        if size > 0 && size <= super::MAX_THUMB_BYTES {
                                             mime = stream
                                                 .ContentType()
                                                 .ok()
@@ -662,6 +725,7 @@ mod imp {
                                     }
                                     self.cached_thumb_bytes_hash = bytes_hash;
                                     self.cached_thumb_sig = sig_now;
+                                    self.empty_thumb_retry_until = None;
                                     // If we got a genuinely fresh cover different from previous track,
                                     // shorten verification window (keep 2s in case player swaps placeholder).
                                     if bytes_hash != 0
@@ -675,10 +739,11 @@ mod imp {
                                 }
                                 super::ThumbDecision::KeepUnchanged => {
                                     let sig_now = hash_sig(&title, &artist, bytes_hash);
-                                    if include_base64 {
+                                    if include_base64 || caller_thumb_sig != Some(sig_now) {
                                         thumbnail_raw = read_bytes;
                                     }
                                     self.cached_thumb_sig = sig_now;
+                                    self.empty_thumb_retry_until = None;
                                     if allow_stale_fallback {
                                         self.thumb_verify_until = None;
                                     }
@@ -692,11 +757,17 @@ mod imp {
                                     if allow_stale_fallback {
                                         self.thumb_verify_until = None;
                                     }
+                                    if bytes_hash == 0 && self.empty_thumb_retry_until.is_none() {
+                                        self.empty_thumb_retry_until =
+                                            Some(now_q + std::time::Duration::from_secs(30));
+                                    }
                                 }
                             }
                             self.cached_title = title;
                             self.cached_artist = artist;
                             self.cached_album = album;
+                        } else if verify_expired {
+                            self.thumb_verify_until = None;
                         }
                     }
                 }
@@ -732,11 +803,16 @@ mod imp {
         }
     }
 
-    static WORKER_TX: OnceLock<SyncSender<PollJob>> = OnceLock::new();
+    enum WorkerMsg {
+        Poll(PollJob),
+        Seek(f64),
+    }
 
-    fn worker_tx() -> &'static SyncSender<PollJob> {
+    static WORKER_TX: OnceLock<SyncSender<WorkerMsg>> = OnceLock::new();
+
+    fn worker_tx() -> &'static SyncSender<WorkerMsg> {
         WORKER_TX.get_or_init(|| {
-            let (tx, rx) = mpsc::sync_channel::<PollJob>(2);
+            let (tx, rx) = mpsc::sync_channel::<WorkerMsg>(4);
             let _ = std::thread::Builder::new()
                 .name("media".into())
                 .stack_size(512 * 1024)
@@ -745,9 +821,32 @@ mod imp {
                         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
                     }
                     let mut state = WorkerState::new();
-                    while let Ok(job) = rx.recv() {
-                        let snap = state.query(job.include_base64, job.cached_thumb_sig);
-                        (job.reply)(snap);
+                    while let Ok(msg) = rx.recv() {
+                        match msg {
+                            WorkerMsg::Poll(job) => {
+                                let snap = state.query(job.include_base64, job.cached_thumb_sig);
+                                (job.reply)(snap);
+                            }
+                            WorkerMsg::Seek(sec) => {
+                                if state.session.is_none() || state.session_dirty.load(Ordering::Acquire) {
+                                    let _ = state.query(false, None);
+                                }
+                                if let Some(ref sess) = state.session {
+                                    let start_ticks = sess
+                                        .GetTimelineProperties()
+                                        .ok()
+                                        .and_then(|tl| tl.StartTime().ok())
+                                        .map(|t| t.Duration)
+                                        .unwrap_or(0);
+                                    let rel_ticks = (sec.max(0.0) * 10_000_000.0).round() as i64;
+                                    let target_ticks = start_ticks.saturating_add(rel_ticks);
+                                    if let Ok(op) = sess.TryChangePlaybackPositionAsync(target_ticks) {
+                                        let _ = op.get();
+                                    }
+                                    notify_ui_wake();
+                                }
+                            }
+                        }
                     }
                     state.detach_manager();
                 });
@@ -763,29 +862,35 @@ mod imp {
         h.finish()
     }
 
+    pub fn seek_media(position_sec: f64) {
+        if position_sec.is_finite() && position_sec >= 0.0 {
+            let _ = worker_tx().try_send(WorkerMsg::Seek(position_sec));
+        }
+    }
+
     pub fn request_media_poll<F>(cached_thumb_sig: Option<u64>, on_done: F) -> bool
     where
         F: FnOnce(MediaSnapshot) + Send + 'static,
     {
         worker_tx()
-            .try_send(PollJob {
+            .try_send(WorkerMsg::Poll(PollJob {
                 include_base64: false,
                 cached_thumb_sig,
                 reply: Box::new(on_done),
-            })
+            }))
             .is_ok()
     }
 
     pub fn query_media(include_base64: bool) -> MediaSnapshot {
         let (tx, rx) = mpsc::sync_channel(1);
         let sent = worker_tx()
-            .send(PollJob {
+            .send(WorkerMsg::Poll(PollJob {
                 include_base64,
                 cached_thumb_sig: None,
                 reply: Box::new(move |snap| {
                     let _ = tx.send(snap);
                 }),
-            })
+            }))
             .is_ok();
         if sent {
             rx.recv().unwrap_or_default()
@@ -830,7 +935,12 @@ mod imp {
     }
 }
 
+pub(crate) const MAX_THUMB_BYTES: u64 = 2 * 1024 * 1024;
+
 pub(crate) fn hash_thumb_bytes(bytes: &[u8]) -> u64 {
+    if bytes.is_empty() {
+        return 0;
+    }
     let mut h: u64 = 0xcbf29ce484222325;
     for &b in bytes {
         h ^= b as u64;
@@ -877,7 +987,10 @@ pub(crate) fn decide_track_thumbnail(
 }
 
 #[cfg(windows)]
-pub use imp::{query_media, request_media_poll, set_media_wakeup};
+pub use imp::{query_media, request_media_poll, seek_media, set_media_wakeup};
+
+#[cfg(not(windows))]
+pub fn seek_media(_position_sec: f64) {}
 
 #[cfg(not(windows))]
 pub fn set_media_wakeup(_hwnd_raw: usize, _msg: u32) {}
@@ -1100,9 +1213,15 @@ mod tests {
             ThumbDecision::AcceptNew
         );
         // 6. Empty stream never commits cover.
+        assert_eq!(hash_thumb_bytes(&[]), 0);
         assert_eq!(
             decide_track_thumbnail(0, h_perunggu, "iqro'", "Memorandum", 0, true),
             ThumbDecision::RejectStaleWait
         );
+    }
+
+    #[test]
+    fn thumb_bytes_limit_supports_high_res_covers() {
+        assert!(MAX_THUMB_BYTES >= 2 * 1024 * 1024);
     }
 }

@@ -23,6 +23,48 @@ pub enum CanvasMode {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FileIconKind {
+    Pdf,
+    MergePdf,
+    Word,
+    Sheet,
+    Slide,
+    Image,
+    ImagePng,
+    ImageWebp,
+    Audio,
+    Video,
+    Archive,
+    Code,
+    Generic,
+}
+
+impl FileIconKind {
+    fn from_filename(name: &str) -> Self {
+        let ext = name
+            .rsplit_once('.')
+            .map(|(_, e)| e.trim().to_ascii_lowercase())
+            .unwrap_or_default();
+        match ext.as_str() {
+            "pdf" => Self::Pdf,
+            "doc" | "docx" | "rtf" | "odt" | "pages" => Self::Word,
+            "xls" | "xlsx" | "csv" | "ods" | "numbers" => Self::Sheet,
+            "ppt" | "pptx" | "odp" | "key" => Self::Slide,
+            "png" => Self::ImagePng,
+            "webp" => Self::ImageWebp,
+            "jpg" | "jpeg" | "gif" | "bmp" | "svg" | "heic" | "ico" | "tiff" | "tif" => Self::Image,
+            "mp3" | "wav" | "flac" | "m4a" | "aac" | "ogg" | "opus" => Self::Audio,
+            "mp4" | "mkv" | "mov" | "avi" | "webm" | "wmv" => Self::Video,
+            "zip" | "rar" | "7z" | "tar" | "gz" | "bz2" | "xz" => Self::Archive,
+            "rs" | "js" | "ts" | "tsx" | "jsx" | "py" | "json" | "toml" | "yaml" | "yml"
+            | "html" | "css" | "md" | "txt" | "xml" | "sql" | "sh" | "ps1" | "bat" | "c"
+            | "cpp" | "h" | "go" | "java" | "kt" => Self::Code,
+            _ => Self::Generic,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Tab {
     Music = 0,
     Notifications = 1,
@@ -30,17 +72,19 @@ pub enum Tab {
     Focus = 3,
     Capture = 4,
     Controls = 5,
-    Settings = 6,
+    Ai = 6,
+    Settings = 7,
 }
 
 impl Tab {
-    pub const ALL: [Tab; 7] = [
+    pub const ALL: [Tab; 8] = [
         Tab::Music,
         Tab::Notifications,
         Tab::Transfer,
         Tab::Focus,
         Tab::Capture,
         Tab::Controls,
+        Tab::Ai,
         Tab::Settings,
     ];
 
@@ -89,6 +133,7 @@ pub enum Action {
     MediaPrev,
     MediaPlayPause,
     MediaNext,
+    SeekBar,
     ImportLrc,
     OffsetLrc(i32),
     CycleLyricCandidate,
@@ -115,12 +160,27 @@ pub enum Action {
     ClipCapture,
     ClipOtp,
     ClipClear,
+    SetConvertQuality(u8),
+    RunFileConvert(&'static str),
+    OpenConvertFolder,
+    SetAiProvider(&'static str),
+    CycleAiProvider,
+    PasteAiKey,
+    ClearAiKey,
+    OpenAiKeyUrl,
+    FocusAiPrompt,
+    SendAiPrompt,
+    AiClipboardAction(&'static str),
+    CopyAiAnswer,
+    ClearAiChat,
     OpenDownloadsFolder,
     CopyMcpConfig,
     ToggleShape,
+    CycleGlassTheme,
     CycleMonitorMode,
     ToggleLanguage,
     ToggleAutoLyrics,
+    ToggleLyricKaraoke,
     ToggleClockDate,
     ToggleDownloadsPill,
     ToggleAutoPeek,
@@ -152,6 +212,7 @@ pub enum Action {
 pub enum TextFieldId {
     FocusCustom,
     TransferNote,
+    AiPrompt,
 }
 
 #[derive(Clone, Debug)]
@@ -310,7 +371,16 @@ pub struct IslandViewModel {
     pub custom_focus_text: String,
 
     pub media: MediaSnapshot,
+    pub scrub_preview_ratio: Option<f32>,
     pub album_rgba: Option<(u32, u32, Vec<u8>)>,
+    pub prev_album_rgba: Option<(u32, u32, Vec<u8>)>,
+    pub track_anim: f32,
+    pub ambient_accent_cur: (f32, f32, f32),
+    pub ambient_accent_target: (f32, f32, f32),
+    pub raw_accent_cur: (f32, f32, f32),
+    pub raw_accent_target: (f32, f32, f32),
+    pub ambient_mix_cur: f32,
+    pub ambient_mix_target: f32,
     pub eq_phase: f32,
     pub lyrics: Vec<LyricLine>,
     pub lyric_candidates: Vec<LyricCandidate>,
@@ -325,6 +395,7 @@ pub struct IslandViewModel {
     pub lyric_scroll: f32,
     pub lyric_scroll_vel: f32,
     pub lyric_anim: f32,
+    pub lyric_karaoke_cur: f32,
     pub lyric_pill_w: f32,
 
     pub pairing_key: Option<String>,
@@ -347,6 +418,16 @@ pub struct IslandViewModel {
     pub control_sub: u8,
     pub clips: Vec<String>,
     pub downloads: Vec<DownloadView>,
+    pub convert_quality: u8,
+    pub convert_busy: bool,
+    pub convert_status: String,
+    pub convert_out_dir: Option<std::path::PathBuf>,
+
+    pub ai_prompt: String,
+    pub ai_messages: Vec<(bool, String)>,
+    pub ai_busy: bool,
+    pub ai_error: String,
+    pub ai_scroll: f32,
 
     pub focused_field: Option<TextFieldId>,
 
@@ -411,7 +492,16 @@ impl IslandViewModel {
             editing_custom_focus: false,
             custom_focus_text: focus_str,
             media: MediaSnapshot::default(),
+            scrub_preview_ratio: None,
             album_rgba: None,
+            prev_album_rgba: None,
+            track_anim: 1.0,
+            ambient_accent_cur: IDLE_AMBIENT_RGB,
+            ambient_accent_target: IDLE_AMBIENT_RGB,
+            raw_accent_cur: IDLE_RAW_RGB,
+            raw_accent_target: IDLE_RAW_RGB,
+            ambient_mix_cur: 0.0,
+            ambient_mix_target: 0.0,
             eq_phase: 0.0,
             lyrics: Vec::new(),
             lyric_candidates: Vec::new(),
@@ -426,6 +516,7 @@ impl IslandViewModel {
             lyric_scroll: 0.0,
             lyric_scroll_vel: 0.0,
             lyric_anim: 1.0,
+            lyric_karaoke_cur: 0.0,
             lyric_pill_w: ACTIVE_W,
             pairing_key: None,
             phone_port: 0,
@@ -445,6 +536,15 @@ impl IslandViewModel {
             control_sub: 0,
             clips: Vec::new(),
             downloads: Vec::new(),
+            convert_quality: 70,
+            convert_busy: false,
+            convert_status: String::new(),
+            convert_out_dir: None,
+            ai_prompt: String::new(),
+            ai_messages: Vec::new(),
+            ai_busy: false,
+            ai_error: String::new(),
+            ai_scroll: 0.0,
             focused_field: None,
             update_status: UpdateStatus::Idle,
         }
@@ -456,6 +556,70 @@ impl IslandViewModel {
             VoiceUiState::Recording { .. }
                 | VoiceUiState::Transcribing
                 | VoiceUiState::Installing { .. }
+        )
+    }
+
+    pub fn sync_album_accent_target(&mut self, snap_immediate: bool) {
+        if self.album_rgba.is_some() {
+            let raw_u8 = extract_album_accent(&self.album_rgba);
+            self.raw_accent_target = (raw_u8.0 as f32, raw_u8.1 as f32, raw_u8.2 as f32);
+            self.ambient_accent_target = boost_vibrant(raw_u8);
+            self.ambient_mix_target = 1.0;
+        } else if !self.media.available {
+            self.raw_accent_target = IDLE_RAW_RGB;
+            self.ambient_accent_target = IDLE_AMBIENT_RGB;
+            self.ambient_mix_target = 0.0;
+        }
+        // When media.available is true but album_rgba is temporarily None (cover loading mid-skip),
+        // hold the previous target color so we dissolve directly from Song A -> Song B without flashing blue.
+        if snap_immediate {
+            self.ambient_accent_cur = self.ambient_accent_target;
+            self.raw_accent_cur = self.raw_accent_target;
+            self.ambient_mix_cur = self.ambient_mix_target;
+        }
+    }
+
+    pub fn is_accent_transitioning(&self) -> bool {
+        let diff3 = |a: (f32, f32, f32), b: (f32, f32, f32)| -> f32 {
+            (a.0 - b.0).abs().max((a.1 - b.1).abs()).max((a.2 - b.2).abs())
+        };
+        diff3(self.ambient_accent_cur, self.ambient_accent_target) >= 0.45
+            || diff3(self.raw_accent_cur, self.raw_accent_target) >= 0.45
+            || (self.ambient_mix_cur - self.ambient_mix_target).abs() >= 0.004
+            || self.track_anim < 0.999
+    }
+
+    pub fn advance_accent_anim(&mut self, dt: f32) -> bool {
+        if !self.is_accent_transitioning() {
+            return false;
+        }
+        let dt_c = dt.clamp(0.0, 0.08);
+        let k = 1.0 - (-dt_c * 4.8).exp();
+        self.ambient_accent_cur = step_color_linear(self.ambient_accent_cur, self.ambient_accent_target, k);
+        self.raw_accent_cur = step_color_linear(self.raw_accent_cur, self.raw_accent_target, k);
+        self.ambient_mix_cur += (self.ambient_mix_target - self.ambient_mix_cur) * k;
+        if self.track_anim < 1.0 {
+            self.track_anim = (self.track_anim + dt_c / 0.30).min(1.0);
+            if self.track_anim >= 0.999 {
+                self.track_anim = 1.0;
+                self.prev_album_rgba = None;
+            }
+        }
+        if !self.is_accent_transitioning() {
+            self.ambient_accent_cur = self.ambient_accent_target;
+            self.raw_accent_cur = self.raw_accent_target;
+            self.ambient_mix_cur = self.ambient_mix_target;
+            self.track_anim = 1.0;
+            self.prev_album_rgba = None;
+        }
+        true
+    }
+
+    pub fn current_raw_accent(&self) -> (u8, u8, u8) {
+        (
+            self.raw_accent_cur.0.round().clamp(0.0, 255.0) as u8,
+            self.raw_accent_cur.1.round().clamp(0.0, 255.0) as u8,
+            self.raw_accent_cur.2.round().clamp(0.0, 255.0) as u8,
         )
     }
 
@@ -491,8 +655,9 @@ impl IslandViewModel {
             Tab::Focus => (408.0, 198.0, 42.0),
             Tab::Capture => (442.0, 198.0, 42.0),
             Tab::Controls => (496.0, 260.0, 38.0),
+            Tab::Ai => (500.0, 326.0, 36.0),
             Tab::Transfer => (498.0, 266.0, 36.0),
-            Tab::Settings => (536.0, 566.0, 36.0),
+            Tab::Settings => (498.0, 304.0, 36.0),
         }
     }
 
@@ -503,9 +668,11 @@ impl IslandViewModel {
     pub fn overlay_size(&self) -> (f32, f32, f32) {
         if let Some(step) = self.tour_step {
             if step == 0 {
-                (436.0, 122.0, 34.0)
+                (452.0, 126.0, 34.0)
+            } else if step >= 4 {
+                (476.0, 158.0, 34.0)
             } else {
-                (444.0, 146.0, 34.0)
+                (460.0, 148.0, 34.0)
             }
         } else if self.update_banner.is_some() {
             (444.0, 128.0, 32.0)
@@ -642,9 +809,12 @@ impl IslandViewModel {
             .get(i + 1)
             .map(|l| l.seconds)
             .unwrap_or_else(|| (start + 4.2).max(self.media.duration.min(start + 6.0)));
-        let dur = (end - start).clamp(0.75, 12.0);
-        let sweep_dur = (dur * 0.88).clamp(0.65, 9.5);
-        let prog = ((t - start) / sweep_dur).clamp(0.0, 1.0) as f32;
+        let prog = if self.config.lyric_karaoke {
+            self.lyrics[i].karaoke_progress(t, end)
+        } else {
+            // Crisp 0.28s luminous wave entrance on beat
+            ((t - start) / 0.28).clamp(0.0, 1.0) as f32
+        };
         Some((i, self.lyrics[i].text.as_str(), prog))
     }
 
@@ -674,7 +844,9 @@ impl IslandViewModel {
     }
 
     pub fn advance_lyric_anim(&mut self, dt: f32) -> bool {
-        let cur_idx = self.current_lyric_info().map(|(i, _, _)| i);
+        let cur_info = self.current_lyric_info().map(|(i, _, p)| (i, p));
+        let cur_idx = cur_info.map(|(i, _)| i);
+        let target_prog = cur_info.map(|(_, p)| p).unwrap_or(0.0);
         let mut active_motion = false;
         if cur_idx != self.lyric_active_idx {
             let prev_idx = self.lyric_active_idx;
@@ -694,17 +866,30 @@ impl IslandViewModel {
             self.lyric_scroll = if forward { 1.0 } else { -1.0 };
             self.lyric_scroll_vel = 0.0;
             self.lyric_anim = 0.0;
+            self.lyric_karaoke_cur = target_prog.min(0.06);
             active_motion = true;
+        } else {
+            // Silky frame-rate-independent liquid filter for karaoke progress sweep
+            let dt_c = dt.clamp(0.0, 0.08);
+            let diff = target_prog - self.lyric_karaoke_cur;
+            if diff.abs() > 0.35 {
+                // Hard seek within same line -> snap smoothly
+                self.lyric_karaoke_cur = target_prog;
+            } else if diff > 0.0004 || diff < -0.04 {
+                let k = 1.0 - (-dt_c * 24.0).exp();
+                self.lyric_karaoke_cur = (self.lyric_karaoke_cur + diff * k).clamp(0.0, 1.0);
+            }
         }
         if self.lyric_scroll != 0.0 || self.lyric_scroll_vel != 0.0 {
             let steps = ((dt / 0.002).ceil() as usize).clamp(1, 14);
             let sub = dt / steps as f32;
             for _ in 0..steps {
-                let acc = -self.lyric_scroll * 138.0 - self.lyric_scroll_vel * 23.5;
+                // Snappy Apple Music critically-damped spring (~220ms settle, zero overshoot)
+                let acc = -self.lyric_scroll * 360.0 - self.lyric_scroll_vel * 37.9;
                 self.lyric_scroll_vel += acc * sub;
                 self.lyric_scroll += self.lyric_scroll_vel * sub;
             }
-            if self.lyric_scroll.abs() < 0.0015 && self.lyric_scroll_vel.abs() < 0.015 {
+            if self.lyric_scroll.abs() < 0.002 && self.lyric_scroll_vel.abs() < 0.02 {
                 self.lyric_scroll = 0.0;
                 self.lyric_scroll_vel = 0.0;
             } else {
@@ -1026,8 +1211,14 @@ impl IslandRenderer {
         let rad = radius * s;
         let mini = vm.is_mini_compact();
         let notch = vm.config.notch_mode || cy < 1.5;
+        // Balanced Apple MacBook hardware ear curvature (10pt compact -> 15pt expanded)
+        let ear_r = if notch {
+            if mini { 5.5 * s } else { (10.0 + morph * 5.0) * s }
+        } else {
+            0.0
+        };
 
-        let sh_pad_x = if mini { (8.0 * s).ceil() as i32 } else { (26.0 * s).ceil() as i32 };
+        let sh_pad_x = if mini { (8.0 * s).ceil() as i32 } else { (26.0 * s).ceil() as i32 } + ear_r.ceil() as i32;
         let sh_pad_top = if notch { 0 } else { (10.0 * s).ceil() as i32 };
         let sh_pad_bot = if mini { (5.0 * s).ceil() as i32 } else { (30.0 * s).ceil() as i32 };
         let cur_x0 = ((px0.floor() as i32) - sh_pad_x).clamp(0, fb_w as i32);
@@ -1061,10 +1252,14 @@ impl IslandRenderer {
         let half_h = (py1 - py0) * 0.5;
         let mid_x = (px0 + px1) * 0.5;
         let mid_y = (py0 + py1) * 0.5;
-        let body_rgb: u8 = 0;
-        let body_b: u8 = 0;
-        let body_a: u8 = 255;
-        let rim_strength: f32 = if vm.hovered_capsule || vm.expanded { 18.0 } else { 13.0 };
+        let theme_spec = IslandTheme::from_name(
+            &vm.config.glass_theme,
+            vm.ambient_accent_cur,
+            vm.ambient_mix_cur,
+            vm.eq_phase,
+            vm.hovered_capsule || vm.expanded,
+        );
+        let body_px = [theme_spec.base_b, theme_spec.base_g, theme_spec.base_r, 255u8];
         let sh_oy = if mini { 1.0 * s } else if notch { 2.5 * s } else { 6.5 * s };
         let sigma = if mini { 1.9 * s } else { 8.5 * s };
         let sigma3 = sigma * 3.0;
@@ -1082,12 +1277,14 @@ impl IslandRenderer {
         let inner_x1 = (px1 - rad - 2.0).floor() as i32;
         let inner_y0 = (py0 + 2.5).ceil() as i32;
         let inner_y1 = (py1 - 2.5).floor() as i32;
-
-        let body_px = [body_b, body_rgb, body_rgb, body_a];
+        let inv_caps_w = 1.0 / (px1 - px0).max(1.0);
+        let inv_caps_h = 1.0 / (py1 - py0).max(1.0);
+        let inv_border_px = 1.0 / (16.0 * s).max(1.0);
 
         for y in cur_y0..cur_y1 {
             let py = y as f32 + 0.5;
             let row = y as usize * stride;
+            let y_norm = ((py - py0) * inv_caps_h).clamp(0.0, 1.0);
 
             let (span_l, span_r) = if y >= fast_y0 && y < fast_y1 && fast_x0 < fast_x1 {
                 (fast_x0.max(cur_x0), fast_x1.min(cur_x1))
@@ -1102,63 +1299,124 @@ impl IslandRenderer {
                 let b = (row + span_r as usize * 4).min(dst_bgra.len());
                 if a < b {
                     let slice = &mut dst_bgra[a..b];
-                    for px in slice.chunks_exact_mut(4) {
-                        px.copy_from_slice(&body_px);
+                    if theme_spec.kind == ThemeKind::Obsidian {
+                        for px in slice.chunks_exact_mut(4) {
+                            px.copy_from_slice(&body_px);
+                        }
+                    } else {
+                        // Sample 2px blocks inside the flat interior for smooth zero-banding gradients at 144 Hz
+                        let dy_top = (py - py0).max(0.0);
+                        let dy_bot = (py1 - py).max(0.0);
+                        let notch_fill_fade = if notch {
+                            (dy_top / (14.0 * s)).clamp(0.0, 1.0)
+                        } else {
+                            1.0
+                        };
+                        let mut x_px = span_l;
+                        for chunk in slice.chunks_mut(8) {
+                            let fx = x_px as f32 + 1.0;
+                            let x_norm = ((fx - px0) * inv_caps_w).clamp(0.0, 1.0);
+                            let edge_d = (fx - px0).min(px1 - fx).min(dy_top).min(dy_bot).max(0.0);
+                            let edge_t = (1.0 - edge_d * inv_border_px).clamp(0.0, 1.0);
+                            let (cr0, cg0, cb0) = theme_spec.sample_fill(x_norm, y_norm, edge_t);
+                            let cr = (cr0 as f32 * notch_fill_fade) as u8;
+                            let cg = (cg0 as f32 * notch_fill_fade) as u8;
+                            let cb = (cb0 as f32 * notch_fill_fade) as u8;
+                            let gpx = [cb, cg, cr, 255u8];
+                            for px in chunk.chunks_exact_mut(4) {
+                                px.copy_from_slice(&gpx);
+                            }
+                            x_px += 2;
+                        }
                     }
                 }
             }
 
+            let notch_fill_fade = if notch {
+                ((py - py0) / (14.0 * s)).clamp(0.0, 1.0)
+            } else {
+                1.0
+            };
+            let notch_rim_fade = if notch {
+                ((py - py0 - 2.0 * s) / (10.0 * s)).clamp(0.0, 1.0)
+            } else {
+                1.0
+            };
+            let notch_sh_fade = if notch {
+                ((py - py0 - ear_r * 0.75) / (12.0 * s)).clamp(0.0, 1.0)
+            } else {
+                (py / (4.5 * s)).clamp(0.0, 1.0)
+            };
+
             let mut eval_x = |x: i32| {
                 let px = x as f32 + 0.5;
-                let d = sd_capsule(px, py, mid_x, mid_y, py0, half_w, half_h, rad, notch);
+                let d = sd_capsule(px, py, mid_x, mid_y, py0, half_w, half_h, rad, ear_r, notch);
                 let di = row + x as usize * 4;
                 if d <= -1.6 {
-                    dst_bgra[di] = body_b;
-                    dst_bgra[di + 1] = body_rgb;
-                    dst_bgra[di + 2] = body_rgb;
-                    dst_bgra[di + 3] = body_a;
+                    if theme_spec.kind == ThemeKind::Obsidian {
+                        dst_bgra[di] = body_px[0];
+                        dst_bgra[di + 1] = body_px[1];
+                        dst_bgra[di + 2] = body_px[2];
+                        dst_bgra[di + 3] = 255;
+                    } else {
+                        let x_norm = ((px - px0) * inv_caps_w).clamp(0.0, 1.0);
+                        let edge_t = (1.0 - (-d) * inv_border_px).clamp(0.0, 1.0);
+                        let (cr, cg, cb) = theme_spec.sample_fill(x_norm, y_norm, edge_t);
+                        dst_bgra[di] = (cb as f32 * notch_fill_fade) as u8;
+                        dst_bgra[di + 1] = (cg as f32 * notch_fill_fade) as u8;
+                        dst_bgra[di + 2] = (cr as f32 * notch_fill_fade) as u8;
+                        dst_bgra[di + 3] = 255;
+                    }
                     return;
                 }
                 if d < 0.75 {
                     let cov = (0.5 - d).clamp(0.0, 1.0);
-                    let rim = (1.0 - ((d + 0.65).abs() / 0.95)).clamp(0.0, 1.0);
-                    let rim_v = (rim * rim_strength * cov) as u8;
-                    let b = ((body_b as f32 * cov) + rim_v as f32).min(255.0) as u8;
-                    let g = ((body_rgb as f32 * cov) + rim_v as f32).min(255.0) as u8;
-                    let r = ((body_rgb as f32 * cov) + rim_v as f32).min(255.0) as u8;
-                    let a_body = body_a as f32 * cov;
+                    let x_norm = ((px - px0) * inv_caps_w).clamp(0.0, 1.0);
+                    let (br, bg, bb) = if theme_spec.kind == ThemeKind::Obsidian {
+                        (0.0f32, 0.0f32, 0.0f32)
+                    } else {
+                        let (r0, g0, b0) = theme_spec.sample_fill(x_norm, y_norm, 1.0);
+                        (r0 as f32 * notch_fill_fade, g0 as f32 * notch_fill_fade, b0 as f32 * notch_fill_fade)
+                    };
+                    let (rr, rg, rb, rim_a_raw) = theme_spec.sample_rim(x_norm, y_norm, d, s);
+                    let rk = rim_a_raw * notch_rim_fade * cov;
+                    let b = ((bb * cov) + rb * rk).min(255.0) as u8;
+                    let g = ((bg * cov) + rg * rk).min(255.0) as u8;
+                    let r = ((br * cov) + rr * rk).min(255.0) as u8;
+                    let a_body = 255.0 * cov;
                     if cov >= 0.995 {
                         dst_bgra[di] = b;
                         dst_bgra[di + 1] = g;
                         dst_bgra[di + 2] = r;
-                        dst_bgra[di + 3] = a_body as u8;
+                        dst_bgra[di + 3] = 255;
                     } else {
-                        let d_sh = sd_capsule(px, py - sh_oy, mid_x, mid_y, py0, half_w, half_h, rad, notch);
-                        let sh_a = if d_sh <= 0.0 {
+                        // Never cast shadow from concave ears (pass ear_r = 0.0) so top corners stay razor-clean
+                        let d_sh = sd_capsule(px, py - sh_oy, mid_x, mid_y, py0, half_w, half_h, rad, 0.0, notch);
+                        let sh_a = (if d_sh <= 0.0 {
                             max_sh_a
                         } else if d_sh < sigma3 {
                             let idx = ((d_sh * inv_sigma3_lut) as usize).min(256);
                             max_sh_a * gauss_lut[idx]
                         } else {
                             0.0
-                        };
+                        }) * notch_sh_fade;
                         let inv = 1.0 - cov;
-                        dst_bgra[di] = b;
-                        dst_bgra[di + 1] = g;
-                        dst_bgra[di + 2] = r;
-                        dst_bgra[di + 3] = (a_body + sh_a * inv).min(255.0) as u8;
+                        let out_a = (a_body + sh_a * inv).min(255.0);
+                        dst_bgra[di] = b.min(out_a as u8);
+                        dst_bgra[di + 1] = g.min(out_a as u8);
+                        dst_bgra[di + 2] = r.min(out_a as u8);
+                        dst_bgra[di + 3] = out_a as u8;
                     }
                     return;
                 }
-                let d_sh = sd_capsule(px, py - sh_oy, mid_x, mid_y, py0, half_w, half_h, rad, notch);
+                let d_sh = sd_capsule(px, py - sh_oy, mid_x, mid_y, py0, half_w, half_h, rad, 0.0, notch);
                 if d_sh < sigma3 {
-                    let top_fade = if notch { 1.0 } else { (py / (4.5 * s)).clamp(0.0, 1.0) };
                     let sh_a = (if d_sh <= 0.0 {
                         max_sh_a
                     } else {
                         let idx = ((d_sh * inv_sigma3_lut) as usize).min(256);
                         max_sh_a * gauss_lut[idx]
-                    }) * top_fade;
+                    }) * notch_sh_fade;
                     if sh_a >= sh_min_a {
                         dst_bgra[di + 3] = sh_a as u8;
                     }
@@ -1210,8 +1468,11 @@ impl IslandRenderer {
                 }
             }
             if morph > 0.08 {
-                let tab_ease = smoothstep(0.0, 1.0, vm.tab_anim);
-                let ea = smoothstep(0.10, 0.60, morph) * tab_ease;
+                let t_clamped = vm.tab_anim.clamp(0.0, 1.0);
+                let tab_ease = 1.0 - (1.0 - t_clamped).powi(3);
+                // Keep 42% minimum visibility during tab switch so nav bar & content glide smoothly with zero blank blink
+                let tab_alpha = 0.42 + 0.58 * tab_ease;
+                let ea = smoothstep(0.10, 0.60, morph) * tab_alpha;
                 if ea > 0.02 {
                     if let Some(ref layer) = self.expanded_cache {
                         let settled_1to1 = vm.expanded
@@ -1223,7 +1484,7 @@ impl IslandRenderer {
                             1.0
                         } else {
                             let morph_scale = 0.88 + 0.12 * smoothstep(0.0, 0.96, morph);
-                            morph_scale * (0.96 + 0.04 * tab_ease)
+                            morph_scale * (0.976 + 0.024 * tab_ease)
                         };
                         composite_layer_clipped(
                             dst_bgra, fb_w, fb_h, layer, mid_x, mid_y, px0, py0, px1, py1, rad, notch,
@@ -1707,7 +1968,7 @@ impl IslandRenderer {
                 self.draw_text_tracked(pm, s, &stat, x + w - 80.0, cy, 66.0, 11.2, FontWeight::Medium, 0.0, C_BLUE, Align::Right);
             }
         } else if vm.media.available && (vm.media.playing || !vm.media.title.is_empty()) {
-            let accent = extract_album_accent(&vm.album_rgba);
+            let accent = vm.current_raw_accent();
             if mini {
                 let dot_cx = x + 11.5;
                 if let Some((aw, ah, ref data)) = vm.album_rgba {
@@ -1724,10 +1985,17 @@ impl IslandRenderer {
                 let art_sz = 24.0;
                 let art_pad = (h - art_sz) * 0.5;
                 let art_r = 8.5;
+                let tr_t = vm.track_anim.clamp(0.0, 1.0);
+                let tr_ease = 1.0 - (1.0 - tr_t).powi(3);
+                if tr_ease < 0.995 {
+                    if let Some((pw, ph, ref pdata)) = vm.prev_album_rgba {
+                        self.blit_rgba(pm, s, pdata, pw, ph, x + art_pad, y + art_pad, art_sz, art_sz, 1.0 - tr_ease, art_r);
+                    }
+                }
                 if let Some((aw, ah, ref data)) = vm.album_rgba {
-                    self.blit_rgba(pm, s, data, aw, ah, x + art_pad, y + art_pad, art_sz, art_sz, 1.0, art_r);
+                    self.blit_rgba(pm, s, data, aw, ah, x + art_pad, y + art_pad, art_sz, art_sz, tr_ease, art_r);
                     self.stroke_rounded(pm, s, x + art_pad + 0.4, y + art_pad + 0.4, art_sz - 0.8, art_sz - 0.8, art_r - 0.4, (255, 255, 255, 28), 0.7);
-                } else {
+                } else if vm.prev_album_rgba.is_none() {
                     self.fill_rounded(pm, s, x + art_pad, y + art_pad, art_sz, art_sz, art_r, C_SURFACE);
                     self.draw_icon(pm, s, "music", x + art_pad + art_sz * 0.5, cy, 11.0, C_WHITE);
                 }
@@ -1755,17 +2023,19 @@ impl IslandRenderer {
                                 Align::Center,
                             );
                         } else {
+                            let tr_dy = (1.0 - tr_ease) * 4.5;
+                            let title_a = (70.0 + 185.0 * tr_ease).clamp(0.0, 255.0) as u8;
                             self.draw_text_tracked(
                                 pm,
                                 s,
                                 &vm.media.title,
                                 x + text_inset,
-                                cy,
+                                cy + tr_dy,
                                 text_w,
                                 12.8,
                                 FontWeight::LyricSoft,
                                 -0.015,
-                                C_PURE_WHITE,
+                                (255, 255, 255, title_a),
                                 Align::Center,
                             );
                         }
@@ -1806,6 +2076,16 @@ impl IslandRenderer {
                         let in_y = main_cy + 15.0 * scroll;
                         let bright_a = (165.0 + 90.0 * settle).clamp(0.0, 255.0) as u8;
                         let dim_a = (62.0 + 40.0 * settle).clamp(0.0, 255.0) as u8;
+                        let line_float = if vm.config.lyric_karaoke {
+                            1.0
+                        } else {
+                            0.65 + 0.35 * (vm.eq_phase * 0.55).sin()
+                        };
+                        let smooth_prog = if vm.config.lyric_karaoke && vm.media.playing {
+                            vm.lyric_karaoke_cur
+                        } else {
+                            prog
+                        };
                         self.draw_lyric_sing_line(
                             pm,
                             s,
@@ -1819,8 +2099,8 @@ impl IslandRenderer {
                             (255, 255, 255, bright_a),
                             (255, 255, 255, dim_a),
                             accent,
-                            prog,
-                            1.0,
+                            smooth_prog,
+                            line_float,
                             Align::Center,
                             clip_y0,
                             clip_y1,
@@ -2001,12 +2281,25 @@ impl IslandRenderer {
             self.fill_circle(pm, s, x + 38.0, y + 38.0, 18.0, C_SURFACE);
             self.draw_mark(pm, s, x + 27.0, y + 27.0, 22.0);
 
-            let title = if en {
-                "Welcome to Luna Land"
+            let is_update = vm.config.onboarded;
+            let title = if is_update {
+                if en {
+                    format!("What's New in v{APP_VERSION}")
+                } else {
+                    format!("Apa yang Baru di v{APP_VERSION}!")
+                }
+            } else if en {
+                format!("Welcome to Luna Land v{APP_VERSION}")
             } else {
-                "Selamat datang di Luna Land"
+                format!("Selamat datang di Luna Land v{APP_VERSION}")
             };
-            let sub = if en {
+            let sub = if is_update {
+                if en {
+                    "Quick 20-second guide to your new AI, Themes & Convert tools?"
+                } else {
+                    "Lihat panduan singkat fitur baru AI, Tema, & Convert?"
+                }
+            } else if en {
                 "Take a quick 30-second tour, or jump right in?"
             } else {
                 "Mau lihat panduan singkat, atau langsung pakai?"
@@ -2014,7 +2307,7 @@ impl IslandRenderer {
             self.draw_text_tracked(
                 pm,
                 s,
-                title,
+                &title,
                 x + 66.0,
                 y + 28.0,
                 w - 86.0,
@@ -2040,14 +2333,14 @@ impl IslandRenderer {
 
             self.fill_rect(pm, s, x + 20.0, y + 72.0, w - 40.0, 1.0, C_HAIRLINE);
 
-            let ver = format!("v{APP_VERSION}");
+            let ver = format!("v{APP_VERSION} · 100% Free");
             self.draw_text_tracked(
                 pm,
                 s,
                 &ver,
                 x + 22.0,
-                y + 96.0,
-                90.0,
+                y + 98.0,
+                140.0,
                 11.2,
                 FontWeight::Medium,
                 0.0,
@@ -2055,9 +2348,15 @@ impl IslandRenderer {
                 Align::Left,
             );
 
-            let start_w = if en { 104.0 } else { 116.0 };
+            let start_w = if is_update {
+                if en { 116.0 } else { 126.0 }
+            } else if en {
+                104.0
+            } else {
+                116.0
+            };
             let skip_w = if en { 68.0 } else { 76.0 };
-            let btn_y = y + 82.0;
+            let btn_y = y + 84.0;
             let start_x = x + w - 20.0 - start_w;
             let skip_x = start_x - 8.0 - skip_w;
 
@@ -2083,7 +2382,13 @@ impl IslandRenderer {
                 btn_y,
                 start_w,
                 28.0,
-                if en { "Start Tour" } else { "Ikut Panduan" },
+                if is_update {
+                    if en { "See New Features" } else { "Lihat Fitur Baru" }
+                } else if en {
+                    "Start Tour"
+                } else {
+                    "Ikut Panduan"
+                },
                 true,
                 false,
                 Action::TourNext,
@@ -2095,52 +2400,52 @@ impl IslandRenderer {
         let clamped = step.clamp(1, 4);
         let (icon, title, line1, line2) = match (clamped, en) {
             (1, false) => (
-                "spark",
-                "Hover & Mode Mini",
-                "Arahkan kursor ke kapsul untuk membuka semua panel.",
-                "Klik 2x kapsul jadi mode mini agar tab browser tetap aman.",
+                "sparkle",
+                "4 Tema Baru + Flush Notch",
+                "Tema Ambient otomatis berubah warna halus ngikutin cover lagu.",
+                "Ganti ke Obsidian, Midnight, Aurora, atau Flush Notch di Pengaturan.",
             ),
             (1, true) => (
-                "spark",
-                "Hover & Mini Mode",
-                "Hover over the pill anytime to open all panels.",
-                "Double-click to shrink into mini mode above browser tabs.",
+                "sparkle",
+                "4 New Themes + Flush Notch",
+                "Ambient theme smoothly shifts color to match your album cover.",
+                "Switch between Obsidian, Midnight, Aurora, & Flush Notch in Settings.",
             ),
             (2, false) => (
-                "music",
-                "Lirik Berjalan Otomatis",
-                "Putar lagu di Spotify, YouTube, atau Apple Music.",
-                "Lirik muncul halus di kapsul, klik untuk geser timing 0,2s.",
+                "sparkle",
+                "AI Chatbot (BYOK) · Alt+Shift+A",
+                "Chat AI langsung di Island pakai API key sendiri (Gemini/Groq gratis).",
+                "Ada tombol 1 klik Ringkas, Terjemahin, & Jelasin isi Clipboard.",
             ),
             (2, true) => (
-                "music",
-                "Live Synced Lyrics",
-                "Play any song on Spotify, YouTube, or Apple Music.",
-                "Synced lyrics appear in the pill with 0.2s timing controls.",
+                "sparkle",
+                "AI Chatbot (BYOK) · Alt+Shift+A",
+                "Multi-turn AI chat in the Island with your own key (free Gemini/Groq).",
+                "Includes 1-click Summarize, Translate, & Explain for your Clipboard.",
             ),
             (3, false) => (
-                "transfer",
-                "Transfer File HP Offline",
-                "Buka tab Kirim lalu scan QR kamera HP untuk kirim file 4 GB.",
-                "Bekerja lewat Wi-Fi lokal atau Direct Offline tanpa internet.",
+                "controls",
+                "Convert File Offline & Scrubber Musik",
+                "Kompres JPG, Gabung PDF, sampai PDF ke Word di Controls -> File.",
+                "Bar durasi lagu sekarang bisa diklik/digeser + riwayat 200 Clipboard.",
             ),
             (3, true) => (
-                "transfer",
-                "Offline Phone Transfer",
-                "Open Transfer and scan the QR code to send files up to 4 GB.",
-                "Works over local Wi-Fi or Direct Offline with zero internet.",
+                "controls",
+                "Offline File Convert & Music Scrubber",
+                "Compress JPG, Merge PDF, & PDF to Word inside Controls -> File.",
+                "Drag the music progress bar to seek + 200-item Clipboard history.",
             ),
             (_, false) => (
-                "controls",
-                "HUD Eksklusif & Siap Pakai",
-                "Volume, kecerahan, dan charger tampil langsung di kapsul.",
-                "Klik kanan kapsul kapan saja untuk Pengaturan atau Update.",
+                "heart",
+                "Dukung Luna Land Tetap 100% Gratis!",
+                "Suka dengan update v0.5.0? Bantu kasih Star di GitHub biar makin ramai.",
+                "Atau traktir kopi biar developer makin semangat rilis fitur baru!",
             ),
             (_, true) => (
-                "controls",
-                "Exclusive HUD & Ready",
-                "Volume, brightness, and charger alerts live in the pill.",
-                "Right-click the pill anytime for Settings or Updates.",
+                "heart",
+                "Keep Luna Land 100% Free & Open-Source!",
+                "Enjoying v0.5.0? Drop a Star on GitHub so more people discover it.",
+                "Or buy the developer a coffee to fuel the next big update!",
             ),
         };
 
@@ -2268,32 +2573,49 @@ impl IslandRenderer {
                 hits,
             );
         } else {
-            let done_w = if en { 108.0 } else { 108.0 };
+            // Final step: prominent GitHub Star + Trakteer CTA buttons + Done
+            let fy = y + h - 42.0;
+            let gap = 8.0;
+            let star_w = 118.0;
+            let sup_w = 122.0;
+            let done_w = 104.0;
+            let star_x = x + 20.0;
+            let sup_x = star_x + star_w + gap;
             let done_x = x + w - 20.0 - done_w;
-            let prev_w = if en { 66.0 } else { 78.0 };
-            let prev_x = done_x - 8.0 - prev_w;
-            self.draw_pill_btn(
-                pm,
-                s,
-                vm,
-                prev_x,
-                btn_y,
-                prev_w,
-                28.0,
-                if en { "Back" } else { "Kembali" },
-                false,
-                false,
-                Action::TourPrev,
-                hits,
+
+            // Gold-accented Star on GitHub button
+            let s_hov = hit_check(self.local_hover, star_x, fy, star_w, 30.0);
+            self.fill_rounded(
+                pm, s, star_x, fy, star_w, 30.0, 15.0,
+                if s_hov { (255, 214, 10, 62) } else { (255, 214, 10, 42) },
             );
+            self.stroke_rounded(pm, s, star_x + 0.5, fy + 0.5, star_w - 1.0, 29.0, 14.5, (255, 214, 10, 120), 0.8);
+            self.draw_text_tracked(
+                pm, s, if en { "★ Star GitHub" } else { "★ Star GitHub" },
+                star_x, fy + 15.0, star_w, 11.8, FontWeight::Bold, -0.01, (255, 232, 128, 255), Align::Center,
+            );
+            hits.push(HitTarget { x: star_x, y: fy, w: star_w, h: 30.0, action: Action::OpenGithub });
+
+            // Warm coral/orange Trakteer button
+            let t_hov = hit_check(self.local_hover, sup_x, fy, sup_w, 30.0);
+            self.fill_rounded(
+                pm, s, sup_x, fy, sup_w, 30.0, 15.0,
+                if t_hov { (255, 118, 64, 245) } else { (245, 96, 48, 235) },
+            );
+            self.draw_text_tracked(
+                pm, s, if en { "Support / Tip" } else { "Trakteer Kopi" },
+                sup_x, fy + 15.0, sup_w, 11.8, FontWeight::Bold, -0.01, C_PURE_WHITE, Align::Center,
+            );
+            hits.push(HitTarget { x: sup_x, y: fy, w: sup_w, h: 30.0, action: Action::OpenSupport });
+
             self.draw_pill_btn(
                 pm,
                 s,
                 vm,
                 done_x,
-                btn_y,
+                fy,
                 done_w,
-                28.0,
+                30.0,
                 if en { "Get Started" } else { "Mulai Pakai" },
                 true,
                 false,
@@ -2560,6 +2882,7 @@ impl IslandRenderer {
                     Tab::Focus => "focus",
                     Tab::Capture => "capture",
                     Tab::Controls => "controls",
+                    Tab::Ai => "sparkle",
                     Tab::Settings => "settings",
                 };
                 self.draw_ghost_icon_btn(
@@ -2598,6 +2921,7 @@ impl IslandRenderer {
                 Tab::Focus => self.draw_focus_tab(pm, s, vm, stage_x, stage_y, stage_w, stage_h, hits),
                 Tab::Capture => self.draw_capture_tab(pm, s, vm, stage_x, stage_y, stage_w, stage_h, hits),
                 Tab::Controls => self.draw_controls_tab(pm, s, vm, stage_x, stage_y, stage_w, stage_h, hits),
+                Tab::Ai => self.draw_ai_tab(pm, s, vm, stage_x, stage_y, stage_w, stage_h, hits),
                 Tab::Settings => self.draw_settings_tab(pm, s, vm, stage_x, stage_y, stage_w, stage_h, hits),
                 Tab::Music => {}
             }
@@ -3133,7 +3457,11 @@ impl IslandRenderer {
                     if row_hov {
                         self.fill_rounded(pm, s, rx - 2.0, ry + 2.0, open_w + 2.0, row_h - 4.0, 8.0, (255, 255, 255, 14));
                     }
-                    self.draw_text_tracked(pm, s, &f.name, rx + 2.0, ry + 12.0, open_w - 6.0, 12.0, FontWeight::Medium, 0.0, C_PURE_WHITE, Align::Left);
+                    let icon_kind = FileIconKind::from_filename(&f.name);
+                    self.draw_file_type_icon(pm, s, rx + 13.0, ry + row_h * 0.5, 24.0, icon_kind, true);
+                    let tx = rx + 30.0;
+                    let tw = (open_w - 34.0).max(40.0);
+                    self.draw_text_tracked(pm, s, &f.name, tx, ry + 12.0, tw, 12.0, FontWeight::Medium, 0.0, C_PURE_WHITE, Align::Left);
                     let tag = if f.shared {
                         if en { "Shared" } else { "Dibagikan" }
                     } else if f.incoming {
@@ -3144,7 +3472,7 @@ impl IslandRenderer {
                         "Tersimpan"
                     };
                     let meta = format!("{} · {tag}", format_bytes(f.bytes));
-                    self.draw_text_tracked(pm, s, &meta, rx + 2.0, ry + 27.0, open_w - 6.0, 10.4, FontWeight::Regular, 0.0, C_MUTED, Align::Left);
+                    self.draw_text_tracked(pm, s, &meta, tx, ry + 27.0, tw, 10.4, FontWeight::Regular, 0.0, C_MUTED, Align::Left);
                     hits.push(HitTarget {
                         x: rx,
                         y: ry + 2.0,
@@ -3282,7 +3610,7 @@ impl IslandRenderer {
         hits: &mut Vec<HitTarget>,
     ) {
         let en = vm.config.is_en();
-        let accent = extract_album_accent(&vm.album_rgba);
+        let accent = vm.current_raw_accent();
         let pad = 22.0;
         let ix = x + pad;
         let iw = w - pad * 2.0;
@@ -3290,10 +3618,20 @@ impl IslandRenderer {
         let art_sz = 52.0;
         let art_x = ix;
         let art_y = y + 19.0;
+        let tr_t = vm.track_anim.clamp(0.0, 1.0);
+        let tr_ease = 1.0 - (1.0 - tr_t).powi(3);
+        if tr_ease < 0.995 {
+            if let Some((pw, ph, ref pdata)) = vm.prev_album_rgba {
+                self.blit_rgba(pm, s, pdata, pw, ph, art_x, art_y, art_sz, art_sz, 1.0 - tr_ease, 14.0);
+            }
+        }
         if let Some((aw, ah, ref data)) = vm.album_rgba {
-            self.blit_rgba(pm, s, data, aw, ah, art_x, art_y, art_sz, art_sz, 1.0, 14.0);
-            self.stroke_rounded(pm, s, art_x + 0.4, art_y + 0.4, art_sz - 0.8, art_sz - 0.8, 13.6, (255, 255, 255, 30), 0.7);
-        } else {
+            let pop = 0.94 + 0.06 * tr_ease;
+            let draw_sz = art_sz * pop;
+            let d_off = (art_sz - draw_sz) * 0.5;
+            self.blit_rgba(pm, s, data, aw, ah, art_x + d_off, art_y + d_off, draw_sz, draw_sz, tr_ease, 14.0 * pop);
+            self.stroke_rounded(pm, s, art_x + d_off + 0.4, art_y + d_off + 0.4, draw_sz - 0.8, draw_sz - 0.8, (14.0 * pop - 0.4).max(2.0), (255, 255, 255, (30.0 * tr_ease) as u8), 0.7);
+        } else if vm.prev_album_rgba.is_none() {
             self.fill_rounded(pm, s, art_x, art_y, art_sz, art_sz, 14.0, (255, 255, 255, 16));
             self.draw_icon(pm, s, "music", art_x + art_sz * 0.5, art_y + art_sz * 0.5, 20.0, C_SECONDARY);
         }
@@ -3322,81 +3660,46 @@ impl IslandRenderer {
             "Spotify · YouTube · Browser".into()
         };
 
-        let has_ver_btn = vm.lyric_candidates.len() > 1;
-        let show_tr_btn = !vm.lyrics.is_empty();
-        let right_chips_w = (if show_tr_btn { 34.0 } else { 0.0 }) + (if has_ver_btn { 40.0 } else { 0.0 });
+        let has_ver_btn = !vm.lyrics.is_empty() && vm.lyric_candidates.len() > 1;
+        let right_chips_w = if has_ver_btn { 40.0 } else { 0.0 };
         let artist_w = (tw - right_chips_w).max(60.0);
 
-        self.draw_text_tracked(pm, s, title, tx, art_y + 17.0, tw, 15.0, FontWeight::LyricSoft, -0.015, C_PURE_WHITE, Align::Left);
-        self.draw_text_tracked(pm, s, &artist, tx, art_y + 36.0, artist_w, 13.0, FontWeight::Regular, -0.008, (255, 255, 255, 142), Align::Left);
+        let tr_dy = (1.0 - tr_ease) * 6.0;
+        let title_a = (64.0 + 191.0 * tr_ease).clamp(0.0, 255.0) as u8;
+        let artist_a = (38.0 + 104.0 * tr_ease).clamp(0.0, 255.0) as u8;
+        self.draw_text_tracked(pm, s, title, tx, art_y + 17.0 + tr_dy, tw, 15.0, FontWeight::LyricSoft, -0.015, (255, 255, 255, title_a), Align::Left);
+        self.draw_text_tracked(pm, s, &artist, tx, art_y + 36.0 + tr_dy * 0.85, artist_w, 13.0, FontWeight::Regular, -0.008, (255, 255, 255, artist_a), Align::Left);
 
         if vm.media.available {
             self.draw_waveform(pm, s, ix + iw - 23.0, art_y + 16.0, vm.eq_phase, vm.media.playing, accent);
         }
-        if show_tr_btn {
-            let mut chip_r = ix + iw;
+        if has_ver_btn {
+            let vw = 36.0;
+            let chip_r = ix + iw - vw;
             let chip_y = art_y + 29.0;
-            let tr_w = 32.0;
-            chip_r -= tr_w;
-            let tr_lbl = if en { "EN" } else { "ID" };
-            let tr_on = vm.config.lyrics_translate;
-            let tr_hov = hit_check(self.local_hover, chip_r, chip_y, tr_w, 20.0);
-            let tr_bg = if tr_on {
-                C_BLUE
-            } else if tr_hov {
-                C_SURFACE_HOVER
-            } else {
-                C_SURFACE
-            };
-            self.fill_rounded(pm, s, chip_r, chip_y, tr_w, 20.0, 10.0, tr_bg);
+            let v_lbl = format!("{}/{}", vm.lyric_candidate_idx + 1, vm.lyric_candidates.len());
+            let v_hov = hit_check(self.local_hover, chip_r, chip_y, vw, 20.0);
+            self.fill_rounded(pm, s, chip_r, chip_y, vw, 20.0, 10.0, if v_hov { C_SURFACE_HOVER } else { C_SURFACE });
             self.draw_text_tracked(
                 pm,
                 s,
-                tr_lbl,
+                &v_lbl,
                 chip_r,
                 chip_y + 10.0,
-                tr_w,
+                vw,
                 9.8,
-                FontWeight::Bold,
+                FontWeight::Medium,
                 0.0,
-                if tr_on || tr_hov { C_PURE_WHITE } else { C_SECONDARY },
+                if v_hov { C_PURE_WHITE } else { C_SECONDARY },
                 Align::Center,
             );
             hits.push(HitTarget {
                 x: chip_r,
                 y: chip_y,
-                w: tr_w,
+                w: vw,
                 h: 20.0,
-                action: Action::ToggleLyricsTranslate,
+                action: Action::CycleLyricCandidate,
             });
-
-            if has_ver_btn {
-                let vw = 36.0;
-                chip_r -= vw + 4.0;
-                let v_lbl = format!("{}/{}", vm.lyric_candidate_idx + 1, vm.lyric_candidates.len());
-                let v_hov = hit_check(self.local_hover, chip_r, chip_y, vw, 20.0);
-                self.fill_rounded(pm, s, chip_r, chip_y, vw, 20.0, 10.0, if v_hov { C_SURFACE_HOVER } else { C_SURFACE });
-                self.draw_text_tracked(
-                    pm,
-                    s,
-                    &v_lbl,
-                    chip_r,
-                    chip_y + 10.0,
-                    vw,
-                    9.8,
-                    FontWeight::Medium,
-                    0.0,
-                    if v_hov { C_PURE_WHITE } else { C_SECONDARY },
-                    Align::Center,
-                );
-                hits.push(HitTarget {
-                    x: chip_r,
-                    y: chip_y,
-                    w: vw,
-                    h: 20.0,
-                    action: Action::CycleLyricCandidate,
-                });
-            }
         }
 
         if vm.lyrics.is_empty() {
@@ -3499,7 +3802,9 @@ impl IslandRenderer {
                     if !is_instrumental_lyric(prev_txt) {
                         let prev_lift = if tr_cur.is_some() { 4.5 } else { 0.0 };
                         let prev_y = center_y - row_step - prev_lift + row_step * scroll;
-                        let prev_a = (48.0 + 135.0 * scroll.max(0.0)).clamp(0.0, 255.0) as u8;
+                        let prev_s = scroll.max(0.0);
+                        let prev_a = (48.0 + 175.0 * prev_s).clamp(0.0, 255.0) as u8;
+                        let prev_sz = 12.0 + 3.2 * prev_s;
                         self.draw_lyric_line_masked(
                             pm,
                             s,
@@ -3507,7 +3812,7 @@ impl IslandRenderer {
                             ix,
                             prev_y,
                             iw,
-                            12.0,
+                            prev_sz,
                             FontWeight::Medium,
                             -0.010,
                             (255, 255, 255, prev_a),
@@ -3524,8 +3829,21 @@ impl IslandRenderer {
                 } else {
                     center_y + row_step * scroll
                 };
-                let sung_a = (155.0 + 100.0 * settle).clamp(0.0, 255.0) as u8;
-                let unsung_a = (66.0 + 38.0 * settle).clamp(0.0, 255.0) as u8;
+                let settle_ease = 1.0 - (1.0 - settle).powi(2);
+                let target_sz = if tr_cur.is_some() { 15.2 } else { 16.5 };
+                let active_sz = 12.8 + (target_sz - 12.8) * settle_ease;
+                let sung_a = (135.0 + 120.0 * settle_ease).clamp(0.0, 255.0) as u8;
+                let unsung_a = (62.0 + 42.0 * settle_ease).clamp(0.0, 255.0) as u8;
+                let line_float = if vm.config.lyric_karaoke {
+                    1.35
+                } else {
+                    1.05 + 0.45 * (vm.eq_phase * 0.55).sin()
+                };
+                let smooth_prog = if vm.config.lyric_karaoke && vm.media.playing {
+                    vm.lyric_karaoke_cur
+                } else {
+                    prog
+                };
                 self.draw_lyric_sing_line(
                     pm,
                     s,
@@ -3533,14 +3851,14 @@ impl IslandRenderer {
                     ix,
                     active_y,
                     iw,
-                    if tr_cur.is_some() { 15.2 } else { 16.5 },
+                    active_sz,
                     FontWeight::Bold,
                     -0.015,
                     (255, 255, 255, sung_a),
                     (255, 255, 255, unsung_a),
                     accent,
-                    prog,
-                    1.35,
+                    smooth_prog,
+                    line_float,
                     Align::Left,
                     stage_top,
                     stage_bot,
@@ -3622,23 +3940,62 @@ impl IslandRenderer {
         }
 
         let scrub_cy = y + h - 63.0;
-        let elapsed = format_clock(vm.media.position);
+        let bar_x = ix + 38.0;
+        let bar_w = iw - 80.0;
+        let can_seek = vm.media.available && vm.media.duration.is_finite() && vm.media.duration > 0.0;
+        let bar_hov = can_seek
+            && (vm.scrub_preview_ratio.is_some()
+                || hit_check(self.local_hover, bar_x - 4.0, scrub_cy - 11.0, bar_w + 8.0, 22.0));
+        let disp_pos = if can_seek {
+            let p = vm.scrub_preview_ratio
+                .map(|r| (r.clamp(0.0, 1.0) as f64) * vm.media.duration)
+                .unwrap_or(vm.media.position);
+            if p.is_finite() { p.clamp(0.0, vm.media.duration) } else { 0.0 }
+        } else {
+            if vm.media.position.is_finite() { vm.media.position.max(0.0) } else { 0.0 }
+        };
+        let elapsed = format_clock(disp_pos);
         let remaining = if vm.media.duration > 0.0 {
-            format!("-{}", format_clock((vm.media.duration - vm.media.position).max(0.0)))
+            format!("-{}", format_clock((vm.media.duration - disp_pos).max(0.0)))
         } else {
             "0:00".into()
         };
-        self.draw_text_tracked(pm, s, &elapsed, ix, scrub_cy, 34.0, 10.5, FontWeight::Medium, 0.0, (255, 255, 255, 128), Align::Left);
-        self.draw_text_tracked(pm, s, &remaining, ix + iw - 38.0, scrub_cy, 38.0, 10.5, FontWeight::Medium, 0.0, (255, 255, 255, 128), Align::Right);
+        let time_col = if vm.scrub_preview_ratio.is_some() {
+            C_PURE_WHITE
+        } else {
+            (255, 255, 255, 128)
+        };
+        self.draw_text_tracked(pm, s, &elapsed, ix, scrub_cy, 34.0, 10.5, FontWeight::Medium, 0.0, time_col, Align::Left);
+        self.draw_text_tracked(pm, s, &remaining, ix + iw - 38.0, scrub_cy, 38.0, 10.5, FontWeight::Medium, 0.0, time_col, Align::Right);
 
-        let bar_x = ix + 38.0;
-        let bar_w = iw - 80.0;
-        let bar_h = 5.5;
-        self.fill_rounded(pm, s, bar_x, scrub_cy - bar_h * 0.5, bar_w, bar_h, bar_h * 0.5, (255, 255, 255, 52));
-        if vm.media.duration > 0.0 {
-            let ratio = (vm.media.position / vm.media.duration).clamp(0.0, 1.0) as f32;
+        let bar_h = if bar_hov { 7.0 } else { 5.5 };
+        self.fill_rounded(
+            pm,
+            s,
+            bar_x,
+            scrub_cy - bar_h * 0.5,
+            bar_w,
+            bar_h,
+            bar_h * 0.5,
+            if bar_hov { (255, 255, 255, 72) } else { (255, 255, 255, 52) },
+        );
+        if can_seek {
+            let ratio = (disp_pos / vm.media.duration).clamp(0.0, 1.0) as f32;
             let fill_w = (bar_w * ratio).max(bar_h);
             self.fill_rounded(pm, s, bar_x, scrub_cy - bar_h * 0.5, fill_w, bar_h, bar_h * 0.5, C_PURE_WHITE);
+            if bar_hov {
+                let knob_x = bar_x + bar_w * ratio;
+                let knob_r = if vm.scrub_preview_ratio.is_some() { 6.4 } else { 5.2 };
+                self.fill_circle(pm, s, knob_x, scrub_cy, knob_r + 2.0, (255, 255, 255, 42));
+                self.fill_circle(pm, s, knob_x, scrub_cy, knob_r, C_PURE_WHITE);
+            }
+            hits.push(HitTarget {
+                x: bar_x - 4.0,
+                y: scrub_cy - 11.0,
+                w: bar_w + 8.0,
+                h: 22.0,
+                action: Action::SeekBar,
+            });
         }
 
         let ctrl_cy = y + h - 30.0;
@@ -3789,7 +4146,7 @@ impl IslandRenderer {
             s,
             x,
             y + 4.0,
-            344.0,
+            (w - 102.0).max(260.0),
             26.0,
             &[
                 (if en { "System" } else { "Sistem" }, Some(Action::SetControlSub(0))),
@@ -3797,13 +4154,14 @@ impl IslandRenderer {
                 (if en { "Voice" } else { "Suara" }, Some(Action::SetControlSub(2))),
                 ("Clip", Some(Action::SetControlSub(3))),
                 (if en { "DL" } else { "Unduh" }, Some(Action::SetControlSub(4))),
+                ("File", Some(Action::SetControlSub(5))),
             ],
             vm.control_sub as usize,
             hits,
         );
 
         let muted = vm.mic_muted.unwrap_or(false);
-        let mic_w = 100.0;
+        let mic_w = 94.0;
         let mic_x = x + w - mic_w;
         let mic_hov = hit_check(self.local_hover, mic_x, y + 4.0, mic_w, 26.0);
         self.fill_rounded(pm, s, mic_x, y + 4.0, mic_w, 26.0, 13.0, if mic_hov { C_SURFACE_HOVER } else { C_SURFACE });
@@ -4175,24 +4533,31 @@ impl IslandRenderer {
             self.draw_pill_btn(pm, s, vm, x, body_y, 108.0, 28.0, if en { "Capture Text" } else { "Ambil Teks" }, true, false, Action::ClipCapture, hits);
             self.draw_pill_btn(pm, s, vm, x + 116.0, body_y, 100.0, 28.0, if en { "Copy OTP" } else { "Salin OTP" }, false, false, Action::ClipOtp, hits);
             self.draw_pill_btn(pm, s, vm, x + 224.0, body_y, 74.0, 28.0, if en { "Clear" } else { "Hapus" }, false, false, Action::ClipClear, hits);
+            if !vm.clips.is_empty() {
+                let cnt_lbl = if en { format!("{} saved", vm.clips.len()) } else { format!("{} tersimpan", vm.clips.len()) };
+                self.draw_text_tracked(pm, s, &cnt_lbl, x + 306.0, body_y + 14.0, w - 310.0, 10.5, FontWeight::Medium, 0.0, C_MUTED, Align::Right);
+            }
 
             let list_h = body_h - 68.0;
             if vm.clips.is_empty() {
                 let empty = if en {
-                    "Click Capture Text to save clipboard snippets for this session."
+                    "Click Capture Text to save up to 200 clipboard snippets (saved across restarts)."
                 } else {
-                    "Klik Ambil Teks untuk menyimpan riwayat clipboard sesi ini."
+                    "Klik Ambil Teks untuk simpan hingga 200 riwayat clipboard (tersimpan permanen)."
                 };
                 self.draw_text_tracked(pm, s, empty, x + 2.0, body_y + 56.0, w - 4.0, 12.0, FontWeight::Regular, 0.0, C_MUTED, Align::Left);
             } else {
                 let row_h = 30.0;
                 let max_rows = (list_h / row_h).floor().max(1.0) as usize;
-                for (i, clip) in vm.clips.iter().take(max_rows).enumerate() {
+                let max_skip = vm.clips.len().saturating_sub(max_rows);
+                let skip = ((vm.scroll_y / row_h).floor().max(0.0) as usize).min(max_skip);
+                for (i, clip) in vm.clips.iter().skip(skip).take(max_rows).enumerate() {
                     let ry = body_y + 38.0 + (i as f32) * row_h;
                     if i > 0 {
                         self.fill_rect(pm, s, x + 2.0, ry, w - 4.0, 1.0, C_HAIRLINE);
                     }
-                    let flat = clip.replace(['\r', '\n'], " ");
+                    let preview: String = clip.chars().take(160).collect();
+                    let flat = preview.replace(['\r', '\n'], " ");
                     self.draw_text_tracked(pm, s, &flat, x + 2.0, ry + 15.0, w - 36.0, 12.0, FontWeight::Regular, 0.0, C_WHITE, Align::Left);
                     self.draw_ghost_icon_btn(pm, s, x + w - 26.0, ry + 2.0, 26.0, "copy", 11.5, false, Some(C_SECONDARY), Action::CopyText(clip.clone()), hits);
                 }
@@ -4211,7 +4576,7 @@ impl IslandRenderer {
                 let bx = x + (i as f32) * (qw + gap);
                 self.draw_pill_btn(pm, s, vm, bx, sy, qw, 24.0, lbl, false, false, Action::WinShortcut(act), hits);
             }
-        } else {
+        } else if vm.control_sub == 4 {
             let list_h = body_h - 34.0;
             if vm.downloads.is_empty() {
                 let empty = if en {
@@ -4266,7 +4631,612 @@ impl IslandRenderer {
                 Action::OpenDownloadsFolder,
                 hits,
             );
+        } else {
+            // Sub-tab 5: 100% Offline File Compress & Convert (JPG/PNG/WebP/PDF)
+            let q_idx = match vm.convert_quality {
+                0..=55 => 0,
+                56..=79 => 1,
+                _ => 2,
+            };
+            self.draw_text_tracked(
+                pm,
+                s,
+                if en { "Quality" } else { "Kualitas" },
+                x + 2.0,
+                body_y + 14.0,
+                110.0,
+                12.0,
+                FontWeight::Medium,
+                -0.01,
+                C_WHITE,
+                Align::Left,
+            );
+            self.draw_segmented(
+                pm,
+                s,
+                x + w - 266.0,
+                body_y + 1.0,
+                266.0,
+                26.0,
+                &[
+                    (if en { "45% Small" } else { "45% Kecil" }, Some(Action::SetConvertQuality(45))),
+                    (if en { "70% Balanced" } else { "70% Pas" }, Some(Action::SetConvertQuality(70))),
+                    (if en { "88% Crisp" } else { "88% Tajam" }, Some(Action::SetConvertQuality(88))),
+                ],
+                q_idx,
+                hits,
+            );
+
+            let row2_y = body_y + 34.0;
+            let row3_y = row2_y + 38.0;
+            let gap = 7.0;
+            let bw = (w - gap * 3.0) / 4.0;
+            let bh = 30.0;
+
+            // Row 1: Image tools (100% offline)
+            self.draw_file_tool_btn(
+                pm,
+                s,
+                x,
+                row2_y,
+                bw,
+                bh,
+                FileIconKind::Image,
+                if en { "Compress JPG" } else { "Kompres JPG" },
+                true,
+                vm.convert_busy,
+                Action::RunFileConvert("jpg"),
+                hits,
+            );
+            self.draw_file_tool_btn(
+                pm,
+                s,
+                x + (bw + gap),
+                row2_y,
+                bw,
+                bh,
+                FileIconKind::ImagePng,
+                if en { "To PNG" } else { "Ke PNG" },
+                false,
+                vm.convert_busy,
+                Action::RunFileConvert("png"),
+                hits,
+            );
+            self.draw_file_tool_btn(
+                pm,
+                s,
+                x + 2.0 * (bw + gap),
+                row2_y,
+                bw,
+                bh,
+                FileIconKind::ImageWebp,
+                if en { "To WebP" } else { "Ke WebP" },
+                false,
+                vm.convert_busy,
+                Action::RunFileConvert("webp"),
+                hits,
+            );
+            self.draw_convert_arrow_btn(
+                pm,
+                s,
+                x + 3.0 * (bw + gap),
+                row2_y,
+                bw,
+                bh,
+                FileIconKind::Image,
+                "Img",
+                FileIconKind::Pdf,
+                "PDF",
+                vm.convert_busy,
+                Action::RunFileConvert("img2pdf"),
+                hits,
+            );
+
+            // Row 2: Document & PDF tools (crisp vector icons + arrows, zero ASCII "->")
+            self.draw_convert_arrow_btn(
+                pm,
+                s,
+                x,
+                row3_y,
+                bw,
+                bh,
+                FileIconKind::Pdf,
+                "PDF",
+                FileIconKind::Image,
+                "JPG",
+                vm.convert_busy,
+                Action::RunFileConvert("pdf2jpg"),
+                hits,
+            );
+            self.draw_file_tool_btn(
+                pm,
+                s,
+                x + (bw + gap),
+                row3_y,
+                bw,
+                bh,
+                FileIconKind::MergePdf,
+                if en { "Merge PDF" } else { "Gabung PDF" },
+                false,
+                vm.convert_busy,
+                Action::RunFileConvert("merge_pdf"),
+                hits,
+            );
+            self.draw_convert_arrow_btn(
+                pm,
+                s,
+                x + 2.0 * (bw + gap),
+                row3_y,
+                bw,
+                bh,
+                FileIconKind::Pdf,
+                "PDF",
+                FileIconKind::Word,
+                "Word",
+                vm.convert_busy,
+                Action::RunFileConvert("pdf2word"),
+                hits,
+            );
+            self.draw_convert_arrow_btn(
+                pm,
+                s,
+                x + 3.0 * (bw + gap),
+                row3_y,
+                bw,
+                bh,
+                FileIconKind::Word,
+                "Doc",
+                FileIconKind::Pdf,
+                "PDF",
+                vm.convert_busy,
+                Action::RunFileConvert("office2pdf"),
+                hits,
+            );
+
+            let status_y = row3_y + 40.0;
+            let status_txt = if vm.convert_busy {
+                if !vm.convert_status.is_empty() {
+                    vm.convert_status.clone()
+                } else if en {
+                    "Converting offline...".to_string()
+                } else {
+                    "Lagi proses offline...".to_string()
+                }
+            } else if !vm.convert_status.is_empty() {
+                vm.convert_status.clone()
+            } else if en {
+                "100% offline. Multi-select supported for Img/Merge PDF. Doc supports Word & PPT."
+                    .to_string()
+            } else {
+                "100% offline. Bisa pilih banyak file untuk Img/Gabung PDF. Doc dukung Word & PPT."
+                    .to_string()
+            };
+            let st_col = if vm.convert_busy { C_BLUE } else if !vm.convert_status.is_empty() { C_WHITE } else { C_MUTED };
+            let st_w = if vm.convert_out_dir.is_some() { w - 118.0 } else { w - 4.0 };
+            self.draw_text_tracked(
+                pm,
+                s,
+                &status_txt,
+                x + 2.0,
+                status_y + 13.0,
+                st_w,
+                11.6,
+                FontWeight::Regular,
+                0.0,
+                st_col,
+                Align::Left,
+            );
+            if vm.convert_out_dir.is_some() {
+                self.draw_pill_btn(
+                    pm,
+                    s,
+                    vm,
+                    x + w - 110.0,
+                    status_y,
+                    110.0,
+                    26.0,
+                    if en { "Open Folder" } else { "Buka Folder" },
+                    false,
+                    false,
+                    Action::OpenConvertFolder,
+                    hits,
+                );
+            }
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_ai_tab(
+        &mut self,
+        pm: &mut Pixmap,
+        s: f32,
+        vm: &IslandViewModel,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        hits: &mut Vec<HitTarget>,
+    ) {
+        let en = vm.config.is_en();
+        let prov = crate::ai_client::normalize_provider(&vm.config.ai_provider);
+        let prov_idx = crate::ai_client::AI_PROVIDERS
+            .iter()
+            .position(|&p| p == prov)
+            .unwrap_or(0);
+
+        if vm.config.ai_api_key.trim().is_empty() {
+            // Clean 2-step BYOK setup card
+            self.draw_segmented(
+                pm,
+                s,
+                x,
+                y + 4.0,
+                w,
+                28.0,
+                &[
+                    ("Gemini", Some(Action::SetAiProvider("gemini"))),
+                    ("Groq", Some(Action::SetAiProvider("groq"))),
+                    ("OpenAI", Some(Action::SetAiProvider("openai"))),
+                    ("OpenRouter", Some(Action::SetAiProvider("openrouter"))),
+                ],
+                prov_idx,
+                hits,
+            );
+
+            let card_y = y + 42.0;
+            let card_h = (h - 72.0).max(96.0);
+            self.fill_rounded(pm, s, x, card_y, w, card_h, 14.0, (255, 255, 255, 13));
+            self.stroke_rounded(pm, s, x + 0.5, card_y + 0.5, w - 1.0, card_h - 1.0, 13.5, (255, 255, 255, 24), 0.7);
+
+            self.draw_icon(pm, s, "sparkle", x + 24.0, card_y + 24.0, 15.0, C_PURE_WHITE);
+            let prov_name = crate::ai_client::provider_label(prov);
+            let title = if en {
+                format!("Quick AI ({prov_name}) · Bring Your Own Key")
+            } else {
+                format!("AI Cepat ({prov_name}) · Pakai API Key Sendiri")
+            };
+            self.draw_text_tracked(
+                pm, s, &title, x + 40.0, card_y + 24.0, w - 52.0, 12.8, FontWeight::Bold, -0.01, C_PURE_WHITE, Align::Left,
+            );
+            let desc = if en {
+                "Copy your API key, then click Paste below. Free tier available on Gemini & Groq."
+            } else {
+                "Copy API key kamu, lalu klik Tempel di bawah. Ada tier gratis di Gemini & Groq."
+            };
+            self.draw_text_tracked(
+                pm, s, desc, x + 16.0, card_y + 46.0, w - 32.0, 11.4, FontWeight::Regular, 0.0, C_SECONDARY, Align::Left,
+            );
+
+            let btn_y = card_y + card_h - 42.0;
+            self.draw_pill_btn(
+                pm,
+                s,
+                vm,
+                x + 16.0,
+                btn_y,
+                148.0,
+                30.0,
+                if en { "Paste API Key" } else { "Tempel API Key" },
+                true,
+                false,
+                Action::PasteAiKey,
+                hits,
+            );
+            self.draw_pill_btn(
+                pm,
+                s,
+                vm,
+                x + 174.0,
+                btn_y,
+                138.0,
+                30.0,
+                if en { "Get Free Key" } else { "Ambil Key Gratis" },
+                false,
+                false,
+                Action::OpenAiKeyUrl,
+                hits,
+            );
+
+            let foot = if en {
+                "Stored locally on your PC and masked on screen · Global shortcut: Alt+Shift+A"
+            } else {
+                "Tersimpan lokal di PC kamu & otomatis disamarkan · Shortcut: Alt+Shift+A"
+            };
+            self.draw_text_tracked(
+                pm, s, foot, x + 2.0, y + h - 14.0, w - 4.0, 10.6, FontWeight::Regular, 0.0, C_MUTED, Align::Left,
+            );
+            return;
+        }
+
+        // Active Quick Ask UI
+        let prov_name = crate::ai_client::provider_label(prov);
+        self.draw_pill_btn(
+            pm,
+            s,
+            vm,
+            x,
+            y + 2.0,
+            88.0,
+            24.0,
+            prov_name,
+            false,
+            true,
+            Action::CycleAiProvider,
+            hits,
+        );
+        let masked = crate::ai_client::mask_api_key(&vm.config.ai_api_key);
+        self.draw_text_tracked(
+            pm, s, &masked, x + 96.0, y + 14.0, 130.0, 11.2, FontWeight::Medium, 0.0, C_MUTED, Align::Left,
+        );
+        self.draw_pill_btn(
+            pm,
+            s,
+            vm,
+            x + w - 196.0,
+            y + 2.0,
+            82.0,
+            24.0,
+            if en { "Swap Key" } else { "Ganti Key" },
+            false,
+            false,
+            Action::PasteAiKey,
+            hits,
+        );
+        self.draw_pill_btn(
+            pm,
+            s,
+            vm,
+            x + w - 108.0,
+            y + 2.0,
+            54.0,
+            24.0,
+            if en { "Reset" } else { "Hapus" },
+            false,
+            false,
+            Action::ClearAiKey,
+            hits,
+        );
+        self.draw_pill_btn(
+            pm,
+            s,
+            vm,
+            x + w - 48.0,
+            y + 2.0,
+            48.0,
+            24.0,
+            if en { "New" } else { "Baru" },
+            false,
+            false,
+            Action::ClearAiChat,
+            hits,
+        );
+
+        let box_y = y + 32.0;
+        let box_h = (h - 70.0).max(110.0);
+
+        if vm.ai_messages.is_empty() && !vm.ai_busy && vm.ai_error.is_empty() {
+            // Clean empty state with 1-click clipboard helpers
+            self.fill_rounded(pm, s, x, box_y, w, box_h, 14.0, (255, 255, 255, 11));
+            self.stroke_rounded(pm, s, x + 0.5, box_y + 0.5, w - 1.0, box_h - 1.0, 13.5, (255, 255, 255, 20), 0.7);
+            self.draw_icon(pm, s, "sparkle", x + w * 0.5, box_y + 34.0, 20.0, (255, 255, 255, 210));
+            self.draw_text_tracked(
+                pm,
+                s,
+                if en { "What can I help with?" } else { "Ada yang bisa dibantu?" },
+                x + 14.0,
+                box_y + 62.0,
+                w - 28.0,
+                13.4,
+                FontWeight::Bold,
+                -0.01,
+                C_PURE_WHITE,
+                Align::Center,
+            );
+            let gap = 8.0;
+            let bw = (w - 36.0 - gap * 2.0) / 3.0;
+            let by = box_y + 84.0;
+            self.draw_pill_btn(
+                pm, s, vm, x + 18.0, by, bw, 28.0,
+                if en { "Summarize" } else { "Ringkas" },
+                false, false, Action::AiClipboardAction("summarize"), hits,
+            );
+            self.draw_pill_btn(
+                pm, s, vm, x + 18.0 + bw + gap, by, bw, 28.0,
+                if en { "Translate" } else { "Terjemahin" },
+                false, false, Action::AiClipboardAction("translate"), hits,
+            );
+            self.draw_pill_btn(
+                pm, s, vm, x + 18.0 + 2.0 * (bw + gap), by, bw, 28.0,
+                if en { "Explain" } else { "Jelasin" },
+                false, false, Action::AiClipboardAction("explain"), hits,
+            );
+            let hint = if en {
+                "1-click Clipboard actions above, or chat below · Alt+Shift+A"
+            } else {
+                "Aksi cepat Clipboard di atas, atau langsung chat di bawah · Alt+Shift+A"
+            };
+            self.draw_text_tracked(
+                pm, s, hint, x + 14.0, box_y + box_h - 20.0, w - 28.0, 10.6, FontWeight::Regular, 0.0, C_MUTED, Align::Center,
+            );
+        } else {
+            // Multi-turn LLM chat feed (user bubbles on RIGHT, AI bubbles on LEFT, auto-pinned to bottom)
+            let line_h = 16.5;
+            let pad_x = 11.0;
+            let pad_y = 7.5;
+            let msg_gap = 8.0;
+            let max_bub_w = w * 0.78;
+            let fsz = 11.6;
+
+            struct BubbleItem {
+                is_user: bool,
+                is_error: bool,
+                is_typing: bool,
+                lines: Vec<String>,
+                bub_w: f32,
+                bub_h: f32,
+            }
+
+            let mut items: Vec<BubbleItem> = Vec::with_capacity(vm.ai_messages.len() + 2);
+            for (is_user, text) in &vm.ai_messages {
+                let lines = self.wrap_lines_island(text, max_bub_w - pad_x * 2.0, fsz, FontWeight::Regular, s, 40);
+                let mut longest = 28.0f32;
+                for l in &lines {
+                    let lw = self.measure_text_w(l, fsz * s, FontWeight::Regular, 0.0) / s;
+                    if lw > longest {
+                        longest = lw;
+                    }
+                }
+                let bub_w = (longest + pad_x * 2.0 + 4.0).clamp(46.0, max_bub_w);
+                let bub_h = (lines.len().max(1) as f32) * line_h + pad_y * 2.0;
+                items.push(BubbleItem {
+                    is_user: *is_user,
+                    is_error: false,
+                    is_typing: false,
+                    lines,
+                    bub_w,
+                    bub_h,
+                });
+            }
+            if vm.ai_busy {
+                let txt = if en { "Thinking…" } else { "Mengetik…" }.to_string();
+                let lw = self.measure_text_w(&txt, fsz * s, FontWeight::Medium, 0.0) / s;
+                items.push(BubbleItem {
+                    is_user: false,
+                    is_error: false,
+                    is_typing: true,
+                    lines: vec![txt],
+                    bub_w: (lw + pad_x * 2.0 + 4.0).clamp(64.0, max_bub_w),
+                    bub_h: line_h + pad_y * 2.0,
+                });
+            } else if !vm.ai_error.is_empty() {
+                let lines = self.wrap_lines_island(&vm.ai_error, max_bub_w - pad_x * 2.0, fsz, FontWeight::Medium, s, 5);
+                let bub_h = (lines.len().max(1) as f32) * line_h + pad_y * 2.0;
+                items.push(BubbleItem {
+                    is_user: false,
+                    is_error: true,
+                    is_typing: false,
+                    lines,
+                    bub_w: max_bub_w,
+                    bub_h,
+                });
+            }
+
+            let total_h: f32 = items.iter().map(|it| it.bub_h).sum::<f32>()
+                + (items.len().saturating_sub(1) as f32) * msg_gap
+                + 8.0;
+            let max_scroll = (total_h - box_h).max(0.0);
+            let scroll_up = vm.ai_scroll.clamp(0.0, max_scroll);
+
+            // Start drawing from top if short, or anchored to bottom (+ scroll_up) if taller than viewport
+            let mut cur_y = if total_h <= box_h {
+                box_y + 4.0
+            } else {
+                box_y + box_h - total_h + scroll_up + 4.0
+            };
+
+            let last_ai_idx = items.iter().rposition(|it| !it.is_user && !it.is_error && !it.is_typing);
+
+            for (idx, it) in items.iter().enumerate() {
+                let by = cur_y;
+                cur_y += it.bub_h + msg_gap;
+                if by + it.bub_h <= box_y || by >= box_y + box_h {
+                    continue;
+                }
+                let bx = if it.is_user { x + w - it.bub_w } else { x };
+                let vis_top = by.max(box_y);
+                let vis_bot = (by + it.bub_h).min(box_y + box_h);
+                let vis_h = (vis_bot - vis_top).max(0.0);
+                if vis_h < 6.0 {
+                    continue;
+                }
+
+                let (bg, fg) = if it.is_user {
+                    ((10, 132, 255, 224), C_PURE_WHITE)
+                } else if it.is_error {
+                    ((255, 69, 58, 36), C_RED)
+                } else if it.is_typing {
+                    ((255, 255, 255, 18), C_BLUE)
+                } else {
+                    ((255, 255, 255, 19), C_WHITE)
+                };
+                self.fill_rounded(pm, s, bx, vis_top, it.bub_w, vis_h, 13.0, bg);
+                if !it.is_user && !it.is_error {
+                    self.stroke_rounded(pm, s, bx + 0.5, vis_top + 0.5, it.bub_w - 1.0, vis_h - 1.0, 12.5, (255, 255, 255, 22), 0.6);
+                }
+
+                for (li, line) in it.lines.iter().enumerate() {
+                    let ly = by + pad_y + (li as f32) * line_h + line_h * 0.48;
+                    if ly < box_y + 7.0 || ly > box_y + box_h - 6.0 {
+                        continue;
+                    }
+                    self.draw_text_tracked(
+                        pm,
+                        s,
+                        line,
+                        bx + pad_x,
+                        ly,
+                        it.bub_w - pad_x * 2.0,
+                        fsz,
+                        if it.is_typing || it.is_error { FontWeight::Medium } else { FontWeight::Regular },
+                        0.0,
+                        fg,
+                        Align::Left,
+                    );
+                }
+
+                // Compact Copy button next to the newest AI reply bubble (only when bubble has >=22px visible)
+                if Some(idx) == last_ai_idx && vis_h >= 22.0 && bx + it.bub_w + 52.0 <= x + w + 2.0 {
+                    let cy_btn = (vis_bot - 22.0).max(box_y + 2.0);
+                    if cy_btn + 22.0 <= box_y + box_h {
+                        self.draw_pill_btn(
+                            pm,
+                            s,
+                            vm,
+                            bx + it.bub_w + 6.0,
+                            cy_btn,
+                            46.0,
+                            22.0,
+                            if en { "Copy" } else { "Salin" },
+                            false,
+                            false,
+                            Action::CopyAiAnswer,
+                            hits,
+                        );
+                    }
+                }
+            }
+        }
+
+        // Bottom input bar
+        let inp_y = y + h - 30.0;
+        self.draw_text_field(
+            pm,
+            s,
+            vm,
+            x,
+            inp_y,
+            w - 70.0,
+            28.0,
+            &vm.ai_prompt,
+            if en { "Ask AI anything… (Enter)" } else { "Tanya AI apa aja… (Enter)" },
+            TextFieldId::AiPrompt,
+            Action::FocusAiPrompt,
+            hits,
+        );
+        self.draw_pill_btn(
+            pm,
+            s,
+            vm,
+            x + w - 62.0,
+            inp_y,
+            62.0,
+            28.0,
+            if en { "Ask" } else { "Kirim" },
+            true,
+            vm.ai_busy,
+            Action::SendAiPrompt,
+            hits,
+        );
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -4282,18 +5252,27 @@ impl IslandRenderer {
         hits: &mut Vec<HitTarget>,
     ) {
         let en = vm.config.is_en();
-        let mut ry = y + 4.0;
-        let lbl_sz = 13.8;
-        let sw_x = x + w - 44.0;
+        let ry = y + 2.0;
+        let lbl_sz = 12.6;
 
-        let r1_cy = ry + 19.0;
+        // Row 1: Style label + Theme cycle + Pill/Notch + ID/EN
+        let r1_cy = ry + 16.0;
         self.draw_text_tracked(
             pm, s,
-            if en { "Island Style" } else { "Bentuk Island" },
-            x + 4.0, r1_cy, 240.0, lbl_sz, FontWeight::Medium, -0.01, C_WHITE, Align::Left,
+            if en { "Style" } else { "Gaya" },
+            x + 4.0, r1_cy, 80.0, lbl_sz, FontWeight::Medium, -0.01, C_WHITE, Align::Left,
+        );
+        let theme_lbl = match vm.config.glass_theme.as_str() {
+            "ambient" => "Ambient",
+            "midnight" => "Midnight",
+            "aurora" => "Aurora",
+            _ => "Obsidian",
+        };
+        self.draw_pill_btn(
+            pm, s, vm, x + w - 318.0, ry + 3.0, 102.0, 26.0, theme_lbl, false, false, Action::CycleGlassTheme, hits,
         );
         self.draw_segmented(
-            pm, s, x + w - 172.0, ry + 3.0, 172.0, 28.0,
+            pm, s, x + w - 208.0, ry + 2.0, 124.0, 28.0,
             &[
                 ("Pill", if vm.config.notch_mode { Some(Action::ToggleShape) } else { None }),
                 ("Notch", if !vm.config.notch_mode { Some(Action::ToggleShape) } else { None }),
@@ -4301,17 +5280,8 @@ impl IslandRenderer {
             if vm.config.notch_mode { 1 } else { 0 },
             hits,
         );
-        ry += 38.0;
-        self.fill_rect(pm, s, x + 4.0, ry - 1.0, w - 8.0, 1.0, C_HAIRLINE);
-
-        let r2_cy = ry + 17.0;
-        self.draw_text_tracked(
-            pm, s,
-            if en { "Language" } else { "Bahasa" },
-            x + 4.0, r2_cy, 240.0, lbl_sz, FontWeight::Medium, -0.01, C_WHITE, Align::Left,
-        );
         self.draw_segmented(
-            pm, s, x + w - 126.0, ry + 3.0, 126.0, 28.0,
+            pm, s, x + w - 76.0, ry + 2.0, 76.0, 28.0,
             &[
                 ("ID", if en { Some(Action::ToggleLanguage) } else { None }),
                 ("EN", if !en { Some(Action::ToggleLanguage) } else { None }),
@@ -4319,177 +5289,161 @@ impl IslandRenderer {
             if en { 1 } else { 0 },
             hits,
         );
-        ry += 38.0;
+
+        let mut ry = ry + 38.0;
         self.fill_rect(pm, s, x + 4.0, ry - 1.0, w - 8.0, 1.0, C_HAIRLINE);
 
-        let r3_cy = ry + 17.0;
+        // Compact 2x2 Quick Toggles Grid (remaining toggles live cleanly in Desktop App)
+        let col_gap = 20.0;
+        let col_w = (w - col_gap) * 0.5;
+        let c1_x = x + 4.0;
+        let c1_sw = x + col_w - 42.0;
+        let c2_x = x + col_w + col_gap;
+        let c2_sw = x + w - 44.0;
+
+        let r2_cy = ry + 18.0;
         self.draw_text_tracked(
             pm, s,
             if en { "Auto-Lyrics" } else { "Lirik Otomatis" },
-            x + 4.0, r3_cy, 170.0, lbl_sz, FontWeight::Medium, -0.01, C_WHITE, Align::Left,
+            c1_x, r2_cy, col_w - 56.0, lbl_sz, FontWeight::Medium, -0.01, C_WHITE, Align::Left,
         );
-        let lyr_lbl_w = self.measure_text_w(if en { "Auto-Lyrics" } else { "Lirik Otomatis" }, lbl_sz * s, FontWeight::Medium, -0.01) / s;
+        self.draw_apple_switch_lg(pm, s, c1_sw, r2_cy - 12.0, vm.config.auto_lyrics, Action::ToggleAutoLyrics, hits);
+
         self.draw_text_tracked(
             pm, s,
-            "LRCLIB",
-            x + 12.0 + lyr_lbl_w, r3_cy, 80.0, 11.8, FontWeight::Regular, 0.0, C_MUTED, Align::Left,
+            if en { "Translate" } else { "Terjemahan" },
+            c2_x, r2_cy, col_w - 56.0, lbl_sz, FontWeight::Medium, -0.01, C_WHITE, Align::Left,
         );
-        self.draw_apple_switch_lg(pm, s, sw_x, r3_cy - 12.0, vm.config.auto_lyrics, Action::ToggleAutoLyrics, hits);
-        ry += 34.0;
+        self.draw_apple_switch_lg(pm, s, c2_sw, r2_cy - 12.0, vm.config.lyrics_translate, Action::ToggleLyricsTranslate, hits);
+
+        ry += 36.0;
         self.fill_rect(pm, s, x + 4.0, ry - 1.0, w - 8.0, 1.0, C_HAIRLINE);
 
-        let r_tr_cy = ry + 17.0;
+        let r3_cy = ry + 18.0;
         self.draw_text_tracked(
             pm, s,
-            if en { "Translate Lyrics" } else { "Terjemahan Lirik" },
-            x + 4.0, r_tr_cy, 330.0, lbl_sz, FontWeight::Medium, -0.01, C_WHITE, Align::Left,
+            if en { "Island HUD" } else { "HUD Island" },
+            c1_x, r3_cy, col_w - 56.0, lbl_sz, FontWeight::Medium, -0.01, C_WHITE, Align::Left,
         );
-        self.draw_apple_switch_lg(pm, s, sw_x, r_tr_cy - 12.0, vm.config.lyrics_translate, Action::ToggleLyricsTranslate, hits);
-        ry += 34.0;
-        self.fill_rect(pm, s, x + 4.0, ry - 1.0, w - 8.0, 1.0, C_HAIRLINE);
+        self.draw_apple_switch_lg(pm, s, c1_sw, r3_cy - 12.0, vm.config.hud_osd, Action::ToggleHudOsd, hits);
 
-        let r_clk_cy = ry + 17.0;
-        self.draw_text_tracked(
-            pm, s,
-            if en { "Show Date in Clock Pill" } else { "Tanggal di Jam Idle" },
-            x + 4.0, r_clk_cy, 330.0, lbl_sz, FontWeight::Medium, -0.01, C_WHITE, Align::Left,
-        );
-        self.draw_apple_switch_lg(pm, s, sw_x, r_clk_cy - 12.0, vm.config.clock_show_date, Action::ToggleClockDate, hits);
-        ry += 34.0;
-        self.fill_rect(pm, s, x + 4.0, ry - 1.0, w - 8.0, 1.0, C_HAIRLINE);
-
-        let r_dl_cy = ry + 17.0;
-        self.draw_text_tracked(
-            pm, s,
-            if en { "Show Downloads in Pill" } else { "Tampilkan Unduhan di Pill" },
-            x + 4.0, r_dl_cy, 330.0, lbl_sz, FontWeight::Medium, -0.01, C_WHITE, Align::Left,
-        );
-        self.draw_apple_switch_lg(pm, s, sw_x, r_dl_cy - 12.0, vm.config.show_downloads_pill, Action::ToggleDownloadsPill, hits);
-        ry += 34.0;
-        self.fill_rect(pm, s, x + 4.0, ry - 1.0, w - 8.0, 1.0, C_HAIRLINE);
-
-        let r_sa_cy = ry + 17.0;
-        self.draw_text_tracked(
-            pm, s,
-            if en { "Compact on Maximized" } else { "Mengecil saat Maximized" },
-            x + 4.0, r_sa_cy, 330.0, lbl_sz, FontWeight::Medium, -0.01, C_WHITE, Align::Left,
-        );
-        self.draw_apple_switch_lg(pm, s, sw_x, r_sa_cy - 12.0, vm.config.auto_peek, Action::ToggleAutoPeek, hits);
-        ry += 34.0;
-        self.fill_rect(pm, s, x + 4.0, ry - 1.0, w - 8.0, 1.0, C_HAIRLINE);
-
-        let r4_cy = ry + 17.0;
-        self.draw_text_tracked(
-            pm, s,
-            if en { "Hide in Fullscreen" } else { "Sembunyi saat Fullscreen" },
-            x + 4.0, r4_cy, 330.0, lbl_sz, FontWeight::Medium, -0.01, C_WHITE, Align::Left,
-        );
-        self.draw_apple_switch_lg(pm, s, sw_x, r4_cy - 12.0, vm.config.fullscreen_auto_hide, Action::ToggleFullscreenHide, hits);
-        ry += 34.0;
-        self.fill_rect(pm, s, x + 4.0, ry - 1.0, w - 8.0, 1.0, C_HAIRLINE);
-
-        let r5_cy = ry + 17.0;
         self.draw_text_tracked(
             pm, s,
             if en { "Notifications" } else { "Notifikasi" },
-            x + 4.0, r5_cy, 330.0, lbl_sz, FontWeight::Medium, -0.01, C_WHITE, Align::Left,
+            c2_x, r3_cy, col_w - 56.0, lbl_sz, FontWeight::Medium, -0.01, C_WHITE, Align::Left,
         );
-        self.draw_apple_switch_lg(pm, s, sw_x, r5_cy - 12.0, !vm.config.silent, Action::ToggleSilent, hits);
-        ry += 34.0;
+        self.draw_apple_switch_lg(pm, s, c2_sw, r3_cy - 12.0, !vm.config.silent, Action::ToggleSilent, hits);
+
+        ry += 36.0;
         self.fill_rect(pm, s, x + 4.0, ry - 1.0, w - 8.0, 1.0, C_HAIRLINE);
 
-        let r6_as_cy = ry + 17.0;
+        // Row 3b: Lyric Highlight Style (Line vs Karaoke sweep)
+        let r3b_cy = ry + 18.0;
         self.draw_text_tracked(
             pm, s,
-            if en { "Start with Windows" } else { "Nyala saat Windows Hidup" },
-            x + 4.0, r6_as_cy, 330.0, lbl_sz, FontWeight::Medium, -0.01, C_WHITE, Align::Left,
+            if en { "Lyric Highlight" } else { "Gaya Lirik" },
+            x + 4.0, r3b_cy, 150.0, lbl_sz, FontWeight::Medium, -0.01, C_WHITE, Align::Left,
         );
-        self.draw_apple_switch_lg(pm, s, sw_x, r6_as_cy - 12.0, vm.config.auto_start, Action::ToggleAutoStart, hits);
-        ry += 34.0;
+        self.draw_segmented(
+            pm, s, x + w - 168.0, ry + 4.0, 168.0, 28.0,
+            &[
+                (if en { "Line" } else { "Baris" }, if vm.config.lyric_karaoke { Some(Action::ToggleLyricKaraoke) } else { None }),
+                ("Karaoke", if !vm.config.lyric_karaoke { Some(Action::ToggleLyricKaraoke) } else { None }),
+            ],
+            if vm.config.lyric_karaoke { 1 } else { 0 },
+            hits,
+        );
+
+        ry += 36.0;
         self.fill_rect(pm, s, x + 4.0, ry - 1.0, w - 8.0, 1.0, C_HAIRLINE);
 
-        let r7_hud_cy = ry + 17.0;
-        self.draw_text_tracked(
-            pm, s,
-            if en { "Island HUD (Vol · Audio · Charge)" } else { "HUD Island (Suara · Audio · Cas)" },
-            x + 4.0, r7_hud_cy, 350.0, lbl_sz, FontWeight::Medium, -0.01, C_WHITE, Align::Left,
-        );
-        self.draw_apple_switch_lg(pm, s, sw_x, r7_hud_cy - 12.0, vm.config.hud_osd, Action::ToggleHudOsd, hits);
-        ry += 34.0;
-        self.fill_rect(pm, s, x + 4.0, ry - 1.0, w - 8.0, 1.0, C_HAIRLINE);
-
-        let r8_mon_cy = ry + 17.0;
-        self.draw_text_tracked(
-            pm, s,
-            if en { "Display Monitor" } else { "Layar Tampilan" },
-            x + 4.0, r8_mon_cy, 250.0, lbl_sz, FontWeight::Medium, -0.01, C_WHITE, Align::Left,
-        );
+        // Row 4: Version/Update + Monitor switcher
+        let r4_cy = ry + 20.0;
         let mon_lbl = match vm.config.monitor_mode.as_str() {
-            "cursor" => if en { "Follow Cursor".into() } else { "Ikuti Kursor".into() },
+            "cursor" => if en { "Cursor".into() } else { "Kursor".into() },
             "primary" => if en { "Primary".into() } else { "Utama".into() },
-            n => format!("Monitor {n}"),
+            n => format!("Mon {n}"),
         };
-        self.draw_pill_btn(pm, s, vm, x + w - 134.0, ry + 3.0, 134.0, 28.0, &mon_lbl, false, false, Action::CycleMonitorMode, hits);
-        ry += 34.0;
-        self.fill_rect(pm, s, x + 4.0, ry - 1.0, w - 8.0, 1.0, C_HAIRLINE);
+        self.draw_pill_btn(pm, s, vm, x + w - 206.0, ry + 7.0, 96.0, 26.0, &mon_lbl, false, false, Action::CycleMonitorMode, hits);
 
-        let r6_cy = ry + 22.0;
         match &vm.update_status {
             UpdateStatus::Idle => {
-                let txt = format!("Luna Land v{APP_VERSION} · {}", if en { "GitHub Releases" } else { "Rilis GitHub" });
-                self.draw_text_tracked(pm, s, &txt, x + 4.0, r6_cy, w - 140.0, 13.2, FontWeight::Medium, -0.01, C_SECONDARY, Align::Left);
-                self.draw_pill_btn(pm, s, vm, x + w - 124.0, ry + 7.0, 124.0, 30.0, if en { "Check Update" } else { "Cek Update" }, false, false, Action::CheckUpdate, hits);
+                let txt = format!("v{APP_VERSION} · GitHub");
+                self.draw_text_tracked(pm, s, &txt, x + 4.0, r4_cy, w - 220.0, 12.4, FontWeight::Medium, -0.01, C_SECONDARY, Align::Left);
+                self.draw_pill_btn(pm, s, vm, x + w - 102.0, ry + 7.0, 102.0, 26.0, if en { "Update" } else { "Cek Update" }, false, false, Action::CheckUpdate, hits);
             }
             UpdateStatus::Checking => {
-                let txt = if en { "Checking for updates…" } else { "Memeriksa pembaruan…" };
-                self.draw_text_tracked(pm, s, txt, x + 4.0, r6_cy, w - 16.0, 13.2, FontWeight::Medium, 0.0, C_WHITE, Align::Left);
+                let txt = if en { "Checking…" } else { "Memeriksa…" };
+                self.draw_text_tracked(pm, s, txt, x + 4.0, r4_cy, w - 220.0, 12.4, FontWeight::Medium, 0.0, C_WHITE, Align::Left);
             }
             UpdateStatus::UpToDate => {
-                let txt = format!("v{APP_VERSION} · {}", if en { "Up to date" } else { "Versi terbaru" });
-                self.draw_text_tracked(pm, s, &txt, x + 4.0, r6_cy, w - 120.0, 13.2, FontWeight::Medium, -0.01, C_WHITE, Align::Left);
-                self.draw_pill_btn(pm, s, vm, x + w - 102.0, ry + 7.0, 102.0, 30.0, if en { "Recheck" } else { "Cek Lagi" }, false, false, Action::CheckUpdate, hits);
+                let txt = format!("v{APP_VERSION} · {}", if en { "Up to date" } else { "Terbaru" });
+                self.draw_text_tracked(pm, s, &txt, x + 4.0, r4_cy, w - 220.0, 12.4, FontWeight::Medium, -0.01, C_WHITE, Align::Left);
+                self.draw_pill_btn(pm, s, vm, x + w - 102.0, ry + 7.0, 102.0, 26.0, if en { "Recheck" } else { "Cek Lagi" }, false, false, Action::CheckUpdate, hits);
             }
             UpdateStatus::Available(info) => {
-                let txt = format!("v{} {}", info.latest_version, if en { "available" } else { "tersedia" });
-                self.draw_text_tracked(pm, s, &txt, x + 4.0, r6_cy, w - 156.0, 13.5, FontWeight::Bold, -0.01, C_PURE_WHITE, Align::Left);
+                let txt = format!("v{} {}", info.latest_version, if en { "ready" } else { "tersedia" });
+                self.draw_text_tracked(pm, s, &txt, x + 4.0, r4_cy, w - 220.0, 12.6, FontWeight::Bold, -0.01, C_PURE_WHITE, Align::Left);
                 if info.asset_url.is_some() {
-                    self.draw_pill_btn(pm, s, vm, x + w - 140.0, ry + 7.0, 140.0, 30.0, if en { "Update Now" } else { "Update Sekarang" }, true, false, Action::InstallUpdate, hits);
+                    self.draw_pill_btn(pm, s, vm, x + w - 102.0, ry + 7.0, 102.0, 26.0, if en { "Install" } else { "Update" }, true, false, Action::InstallUpdate, hits);
                 } else {
-                    self.draw_pill_btn(pm, s, vm, x + w - 126.0, ry + 7.0, 126.0, 30.0, if en { "Open Release" } else { "Buka Rilis" }, true, false, Action::OpenReleasePage, hits);
+                    self.draw_pill_btn(pm, s, vm, x + w - 102.0, ry + 7.0, 102.0, 26.0, if en { "Open" } else { "Buka" }, true, false, Action::OpenReleasePage, hits);
                 }
             }
             UpdateStatus::Downloading(pct) => {
-                let txt = if en { format!("Downloading update… {pct}%") } else { format!("Mengunduh update… {pct}%") };
-                self.draw_text_tracked(pm, s, &txt, x + 4.0, r6_cy, w - 16.0, 13.2, FontWeight::Medium, 0.0, C_PURE_WHITE, Align::Left);
+                let txt = if en { format!("Updating {pct}%") } else { format!("Mengunduh {pct}%") };
+                self.draw_text_tracked(pm, s, &txt, x + 4.0, r4_cy, w - 220.0, 12.4, FontWeight::Medium, 0.0, C_PURE_WHITE, Align::Left);
             }
             UpdateStatus::Error(err) => {
-                self.draw_text_tracked(pm, s, err, x + 4.0, r6_cy, w - 110.0, 12.2, FontWeight::Regular, 0.0, C_ORANGE, Align::Left);
-                self.draw_pill_btn(pm, s, vm, x + w - 98.0, ry + 7.0, 98.0, 30.0, if en { "Retry" } else { "Coba Lagi" }, false, false, Action::CheckUpdate, hits);
+                self.draw_text_tracked(pm, s, err, x + 4.0, r4_cy, w - 220.0, 11.8, FontWeight::Regular, 0.0, C_ORANGE, Align::Left);
+                self.draw_pill_btn(pm, s, vm, x + w - 102.0, ry + 7.0, 102.0, 26.0, if en { "Retry" } else { "Coba Lagi" }, false, false, Action::CheckUpdate, hits);
             }
         }
 
-        let fy = y + h - 26.0;
-        let f_cy = fy + 12.0;
+        let fy = y + h - 28.0;
+        let f_cy = fy + 13.0;
         let mut lx = x + 4.0;
-        let links: [(&str, Action); 6] = [
-            (if en { "App" } else { "App" }, Action::OpenWebApp),
-            (if en { "Tour" } else { "Panduan" }, Action::StartTour),
-            ("GitHub", Action::OpenGithub),
-            (if en { "Import" } else { "Impor" }, Action::ImportJson),
-            (if en { "Export" } else { "Ekspor" }, Action::ExportJson),
-            (if en { "Support" } else { "Trakteer" }, Action::OpenSupport),
+        let links: [(&str, Action); 2] = [
+            (if en { "All Settings" } else { "Semua" }, Action::OpenWebApp),
+            (if en { "What's New" } else { "Panduan" }, Action::StartTour),
         ];
         for (idx, (lbl, act)) in links.into_iter().enumerate() {
             if idx > 0 {
-                self.draw_text_tracked(pm, s, "·", lx + 3.0, f_cy, 12.0, 12.4, FontWeight::Regular, 0.0, (255, 255, 255, 56), Align::Center);
-                lx += 18.0;
+                self.draw_text_tracked(pm, s, "·", lx + 2.0, f_cy, 10.0, 11.8, FontWeight::Regular, 0.0, (255, 255, 255, 56), Align::Center);
+                lx += 14.0;
             }
-            let tw = (self.measure_text_w(lbl, 12.6 * s, FontWeight::Medium, 0.0) / s).ceil() + 6.0;
-            let hov = hit_check(self.local_hover, lx - 2.0, fy - 2.0, tw + 4.0, 26.0);
-            self.draw_text_tracked(pm, s, lbl, lx, f_cy, tw, 12.6, FontWeight::Medium, 0.0, if hov { C_PURE_WHITE } else { C_SECONDARY }, Align::Left);
-            hits.push(HitTarget { x: lx - 2.0, y: fy - 2.0, w: tw + 4.0, h: 26.0, action: act });
-            lx += tw - 4.0;
+            let tw = (self.measure_text_w(lbl, 11.8 * s, FontWeight::Medium, 0.0) / s).ceil() + 4.0;
+            let hov = hit_check(self.local_hover, lx - 2.0, fy, tw + 4.0, 26.0);
+            self.draw_text_tracked(pm, s, lbl, lx, f_cy, tw, 11.8, FontWeight::Medium, 0.0, if hov { C_PURE_WHITE } else { C_SECONDARY }, Align::Left);
+            hits.push(HitTarget { x: lx - 2.0, y: fy, w: tw + 4.0, h: 26.0, action: act });
+            lx += tw + 4.0;
         }
+
+        // Prominent Star GitHub + Trakteer pills right in Island Settings footer
+        let star_w = 104.0;
+        let star_x = lx + 4.0;
+        let s_hov = hit_check(self.local_hover, star_x, fy, star_w, 26.0);
+        self.fill_rounded(
+            pm, s, star_x, fy, star_w, 26.0, 13.0,
+            if s_hov { (255, 214, 10, 62) } else { (255, 214, 10, 38) },
+        );
+        self.stroke_rounded(pm, s, star_x + 0.5, fy + 0.5, star_w - 1.0, 25.0, 12.5, (255, 214, 10, 110), 0.7);
+        self.draw_text_tracked(
+            pm, s, "★ Star GitHub", star_x, f_cy, star_w, 11.4, FontWeight::Bold, -0.01, (255, 232, 128, 255), Align::Center,
+        );
+        hits.push(HitTarget { x: star_x, y: fy, w: star_w, h: 26.0, action: Action::OpenGithub });
+
+        let sup_w = 96.0;
+        let sup_x = star_x + star_w + 7.0;
+        let t_hov = hit_check(self.local_hover, sup_x, fy, sup_w, 26.0);
+        self.fill_rounded(
+            pm, s, sup_x, fy, sup_w, 26.0, 13.0,
+            if t_hov { (255, 118, 64, 245) } else { (245, 96, 48, 230) },
+        );
+        self.draw_text_tracked(
+            pm, s, if en { "Support ♥" } else { "Trakteer ♥" }, sup_x, f_cy, sup_w, 11.4, FontWeight::Bold, -0.01, C_PURE_WHITE, Align::Center,
+        );
+        hits.push(HitTarget { x: sup_x, y: fy, w: sup_w, h: 26.0, action: Action::OpenSupport });
 
         let quit_lbl = if en { "Quit" } else { "Keluar" };
         let qw = (self.measure_text_w(quit_lbl, 12.6 * s, FontWeight::Medium, 0.0) / s).ceil() + 14.0;
@@ -4544,6 +5498,335 @@ impl IslandRenderer {
             fg,
             Align::Center,
         );
+        hits.push(HitTarget { x, y, w, h, action });
+    }
+
+    /// Crisp Apple-style vector file-type icon (PDF, Word, Sheet, Slide, Image, Audio, Video, Zip, Code, Generic).
+    fn draw_file_type_icon(
+        &mut self,
+        pm: &mut Pixmap,
+        s: f32,
+        cx: f32,
+        cy: f32,
+        h_size: f32,
+        kind: FileIconKind,
+        show_badge: bool,
+    ) {
+        let is_photo = matches!(kind, FileIconKind::Image | FileIconKind::ImagePng | FileIconKind::ImageWebp);
+        let is_tile = matches!(kind, FileIconKind::Audio | FileIconKind::Video | FileIconKind::Archive);
+
+        if matches!(kind, FileIconKind::MergePdf) {
+            // Two overlapping mini red PDF sheets
+            let w1 = h_size * 0.72;
+            let h1 = h_size * 0.86;
+            let ox = h_size * 0.14;
+            let oy = h_size * 0.10;
+            self.fill_rounded(pm, s, cx - w1 * 0.5 - ox, cy - h1 * 0.5 - oy, w1, h1, 2.2, (255, 69, 58, 145));
+            self.fill_rounded(pm, s, cx - w1 * 0.5 + ox, cy - h1 * 0.5 + oy, w1, h1, 2.2, (255, 69, 58, 245));
+            // Crisp white horizontal doc lines on front sheet
+            let lx = cx - w1 * 0.28 + ox;
+            let lw = w1 * 0.56;
+            self.fill_rounded(pm, s, lx, cy - h1 * 0.08 + oy, lw, 1.35, 0.65, (255, 255, 255, 235));
+            self.fill_rounded(pm, s, lx, cy + h1 * 0.16 + oy, lw * 0.72, 1.35, 0.65, (255, 255, 255, 195));
+            return;
+        }
+
+        if is_photo {
+            let w = h_size * 0.96;
+            let h = h_size * 0.86;
+            let x = cx - w * 0.5;
+            let y = cy - h * 0.5;
+            let r = (h * 0.22).max(2.4);
+            let bg = match kind {
+                FileIconKind::ImagePng => (50, 173, 230, 235),   // Apple Cyan
+                FileIconKind::ImageWebp => (94, 92, 230, 235),   // Apple Indigo
+                _ => (191, 90, 242, 235),                        // Apple Purple
+            };
+            self.fill_rounded(pm, s, x, y, w, h, r, bg);
+            // Crisp white sun dot
+            self.fill_circle(pm, s, x + w * 0.30, y + h * 0.32, (h * 0.11).max(1.25), (255, 255, 255, 240));
+            // Crisp twin mountain peaks
+            let mut pb = PathBuilder::new();
+            pb.move_to((x + w * 0.14) * s, (y + h * 0.82) * s);
+            pb.line_to((x + w * 0.42) * s, (y + h * 0.46) * s);
+            pb.line_to((x + w * 0.60) * s, (y + h * 0.66) * s);
+            pb.line_to((x + w * 0.72) * s, (y + h * 0.52) * s);
+            pb.line_to((x + w * 0.88) * s, (y + h * 0.82) * s);
+            pb.close();
+            if let Some(path) = pb.finish() {
+                let mut paint = Paint::default();
+                paint.set_color_rgba8(255, 255, 255, 230);
+                paint.anti_alias = true;
+                pm.fill_path(&path, &paint, FillRule::Winding, Transform::identity(), None);
+            }
+            return;
+        }
+
+        if is_tile {
+            let w = h_size * 0.88;
+            let h = h_size * 0.88;
+            let x = cx - w * 0.5;
+            let y = cy - h * 0.5;
+            let r = (h * 0.24).max(2.6);
+            let (bg, icon_name) = match kind {
+                FileIconKind::Audio => ((255, 55, 95, 235), "music"),
+                FileIconKind::Video => ((94, 92, 230, 235), "play"),
+                _ => ((255, 159, 10, 235), "save"),
+            };
+            self.fill_rounded(pm, s, x, y, w, h, r, bg);
+            if matches!(kind, FileIconKind::Archive) && show_badge {
+                self.draw_text_tracked(
+                    pm,
+                    s,
+                    "ZIP",
+                    x,
+                    cy,
+                    w,
+                    (h * 0.34).clamp(6.8, 8.6),
+                    FontWeight::Bold,
+                    0.02,
+                    C_PURE_WHITE,
+                    Align::Center,
+                );
+            } else {
+                self.draw_icon(pm, s, icon_name, cx, cy, h * 0.44, C_PURE_WHITE);
+            }
+            return;
+        }
+
+        // Folded-corner document silhouette (PDF, Word, Sheet, Slide, Code, Generic)
+        let w = h_size * 0.80;
+        let h = h_size;
+        let x = cx - w * 0.5;
+        let y = cy - h * 0.5;
+        let fold = (w * 0.32).max(3.2);
+        let (accent, badge_lbl) = match kind {
+            FileIconKind::Pdf => ((255, 69, 58, 245), "PDF"),      // Apple Red
+            FileIconKind::Word => ((10, 132, 255, 245), "DOC"),    // Apple Blue
+            FileIconKind::Sheet => ((48, 209, 88, 245), "XLS"),    // Apple Green
+            FileIconKind::Slide => ((255, 159, 10, 245), "PPT"),   // Apple Orange
+            FileIconKind::Code => ((100, 210, 255, 235), "TXT"),   // Apple Teal
+            _ => ((142, 142, 147, 225), "FILE"),                   // Neutral Slate
+        };
+
+        // Main folded page body
+        let mut pb = PathBuilder::new();
+        pb.move_to(x * s, (y + 2.0) * s);
+        pb.quad_to(x * s, y * s, (x + 2.0) * s, y * s);
+        pb.line_to((x + w - fold) * s, y * s);
+        pb.line_to((x + w) * s, (y + fold) * s);
+        pb.line_to((x + w) * s, (y + h - 2.0) * s);
+        pb.quad_to((x + w) * s, (y + h) * s, (x + w - 2.0) * s, (y + h) * s);
+        pb.line_to((x + 2.0) * s, (y + h) * s);
+        pb.quad_to(x * s, (y + h) * s, x * s, (y + h - 2.0) * s);
+        pb.close();
+        if let Some(path) = pb.finish() {
+            let mut paint = Paint::default();
+            paint.set_color_rgba8(accent.0, accent.1, accent.2, accent.3);
+            paint.anti_alias = true;
+            pm.fill_path(&path, &paint, FillRule::Winding, Transform::identity(), None);
+        }
+
+        // Folded corner dog-ear highlight
+        let mut fp = PathBuilder::new();
+        fp.move_to((x + w - fold) * s, y * s);
+        fp.line_to((x + w - fold) * s, (y + fold) * s);
+        fp.line_to((x + w) * s, (y + fold) * s);
+        fp.close();
+        if let Some(path) = fp.finish() {
+            let mut paint = Paint::default();
+            paint.set_color_rgba8(255, 255, 255, 115);
+            paint.anti_alias = true;
+            pm.fill_path(&path, &paint, FillRule::Winding, Transform::identity(), None);
+        }
+
+        if show_badge && h_size >= 20.0 {
+            // Clean frosted-white bottom band with bold extension text ("PDF", "DOC", etc.)
+            let fsz = if badge_lbl.len() >= 4 { 6.2 } else { 7.0 };
+            self.draw_text_tracked(
+                pm,
+                s,
+                badge_lbl,
+                x,
+                y + h * 0.68,
+                w,
+                fsz,
+                FontWeight::Bold,
+                0.02,
+                C_PURE_WHITE,
+                Align::Center,
+            );
+        } else {
+            // Compact button icon: crisp white micro document lines
+            let lx = x + w * 0.20;
+            let lw = w * 0.60;
+            let lh = (h * 0.095).max(1.2);
+            self.fill_rounded(pm, s, lx, y + h * 0.50, lw, lh, lh * 0.5, (255, 255, 255, 235));
+            self.fill_rounded(pm, s, lx, y + h * 0.70, lw * 0.68, lh, lh * 0.5, (255, 255, 255, 195));
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_file_tool_btn(
+        &mut self,
+        pm: &mut Pixmap,
+        s: f32,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        icon: FileIconKind,
+        label: &str,
+        primary: bool,
+        active: bool,
+        action: Action,
+        hits: &mut Vec<HitTarget>,
+    ) {
+        let hov = hit_check(self.local_hover, x, y, w, h);
+        let bg = if primary {
+            if hov { (255, 255, 255, 235) } else { C_PURE_WHITE }
+        } else if active {
+            if hov { (255, 255, 255, 48) } else { (255, 255, 255, 36) }
+        } else if hov {
+            C_SURFACE_HOVER
+        } else {
+            C_SURFACE
+        };
+        let fg = if primary { (14, 14, 16, 255) } else { C_PURE_WHITE };
+        self.fill_rounded(pm, s, x, y, w, h, h * 0.5, bg);
+
+        let fsz = 11.4;
+        let icon_h = 13.0;
+        let icon_w = 12.5;
+        let gap = 5.0;
+        let tw = self.measure_text_w(label, fsz * s, FontWeight::Medium, -0.01) / s;
+        let total = icon_w + gap + tw;
+        let start_x = x + ((w - total) * 0.5).max(6.0);
+        let cy = y + h * 0.5;
+
+        self.draw_file_type_icon(pm, s, start_x + icon_w * 0.5, cy, icon_h, icon, false);
+        self.draw_text_tracked(
+            pm,
+            s,
+            label,
+            start_x + icon_w + gap,
+            cy,
+            (w - (start_x - x) - icon_w - gap - 4.0).max(20.0),
+            fsz,
+            FontWeight::Medium,
+            -0.01,
+            fg,
+            Align::Left,
+        );
+
+        hits.push(HitTarget { x, y, w, h, action });
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_convert_arrow_btn(
+        &mut self,
+        pm: &mut Pixmap,
+        s: f32,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        left_icon: FileIconKind,
+        left_lbl: &str,
+        right_icon: FileIconKind,
+        right_lbl: &str,
+        active: bool,
+        action: Action,
+        hits: &mut Vec<HitTarget>,
+    ) {
+        let hov = hit_check(self.local_hover, x, y, w, h);
+        let bg = if active {
+            if hov { (255, 255, 255, 48) } else { (255, 255, 255, 36) }
+        } else if hov {
+            C_SURFACE_HOVER
+        } else {
+            C_SURFACE
+        };
+        self.fill_rounded(pm, s, x, y, w, h, h * 0.5, bg);
+
+        let fsz = 11.2;
+        let lw = self.measure_text_w(left_lbl, fsz * s, FontWeight::Medium, -0.01) / s;
+        let rw = self.measure_text_w(right_lbl, fsz * s, FontWeight::Medium, -0.01) / s;
+        let icon_h = 12.0;
+        let icon_w = 10.5;
+        let igap = 3.0;
+        let arrow_w = 8.0;
+        let pad = 3.5;
+        let full_w = icon_w + igap + lw + pad + arrow_w + pad + icon_w + igap + rw;
+        let show_both = full_w <= w - 8.0;
+        let total = if show_both {
+            full_w
+        } else {
+            icon_w + igap + lw + pad + arrow_w + pad + rw
+        };
+        let mut cur_x = x + ((w - total) * 0.5).max(5.0);
+        let cy = y + h * 0.5;
+
+        self.draw_file_type_icon(pm, s, cur_x + icon_w * 0.5, cy, icon_h, left_icon, false);
+        cur_x += icon_w + igap;
+
+        self.draw_text_tracked(
+            pm,
+            s,
+            left_lbl,
+            cur_x,
+            cy,
+            lw + 4.0,
+            fsz,
+            FontWeight::Medium,
+            -0.01,
+            C_PURE_WHITE,
+            Align::Left,
+        );
+        cur_x += lw + pad;
+
+        // Crisp anti-aliased vector right arrow (replaces ugly ASCII "->")
+        let ax0 = cur_x;
+        let ax1 = ax0 + arrow_w;
+        let mut pb = PathBuilder::new();
+        pb.move_to(ax0 * s, cy * s);
+        pb.line_to(ax1 * s, cy * s);
+        pb.move_to((ax1 - 3.0) * s, (cy - 2.6) * s);
+        pb.line_to(ax1 * s, cy * s);
+        pb.line_to((ax1 - 3.0) * s, (cy + 2.6) * s);
+        if let Some(path) = pb.finish() {
+            let mut paint = Paint::default();
+            paint.set_color_rgba8(255, 255, 255, if hov { 235 } else { 175 });
+            paint.anti_alias = true;
+            let stroke = Stroke {
+                width: 1.3 * s,
+                line_cap: LineCap::Round,
+                line_join: LineJoin::Round,
+                ..Stroke::default()
+            };
+            pm.stroke_path(&path, &paint, &stroke, Transform::identity(), None);
+        }
+        cur_x = ax1 + pad;
+
+        if show_both {
+            self.draw_file_type_icon(pm, s, cur_x + icon_w * 0.5, cy, icon_h, right_icon, false);
+            cur_x += icon_w + igap;
+        }
+
+        self.draw_text_tracked(
+            pm,
+            s,
+            right_lbl,
+            cur_x,
+            cy,
+            rw + 4.0,
+            fsz,
+            FontWeight::Medium,
+            -0.01,
+            C_PURE_WHITE,
+            Align::Left,
+        );
+
         hits.push(HitTarget { x, y, w, h, action });
     }
 
@@ -4829,6 +6112,45 @@ impl IslandRenderer {
                         cx + r * 0.86 * a.cos(), cy + r * 0.86 * a.sin(),
                         col, sw * 1.1,
                     );
+                }
+            }
+            "sparkle" => {
+                // Crisp 4-point Apple Intelligence sparkle + companion mini star
+                let mut pb = PathBuilder::new();
+                let sx = (cx - r * 0.10) * s;
+                let sy = (cy + r * 0.06) * s;
+                let sr = r * 0.78 * s;
+                let ir = sr * 0.24;
+                pb.move_to(sx, sy - sr);
+                pb.quad_to(sx + ir * 0.5, sy - ir * 0.5, sx + sr, sy);
+                pb.quad_to(sx + ir * 0.5, sy + ir * 0.5, sx, sy + sr);
+                pb.quad_to(sx - ir * 0.5, sy + ir * 0.5, sx - sr, sy);
+                pb.quad_to(sx - ir * 0.5, sy - ir * 0.5, sx, sy - sr);
+                pb.close();
+                if let Some(path) = pb.finish() {
+                    let mut paint = Paint::default();
+                    paint.set_color_rgba8(col.0, col.1, col.2, col.3);
+                    paint.anti_alias = true;
+                    pm.fill_path(&path, &paint, FillRule::Winding, Transform::identity(), None);
+                }
+                let mx = (cx + r * 0.62) * s;
+                let my = (cy - r * 0.58) * s;
+                let mr = r * 0.30 * s;
+                let mut pb2 = PathBuilder::new();
+                pb2.move_to(mx, my - mr);
+                pb2.line_to(mx + mr * 0.28, my - mr * 0.28);
+                pb2.line_to(mx + mr, my);
+                pb2.line_to(mx + mr * 0.28, my + mr * 0.28);
+                pb2.line_to(mx, my + mr);
+                pb2.line_to(mx - mr * 0.28, my + mr * 0.28);
+                pb2.line_to(mx - mr, my);
+                pb2.line_to(mx - mr * 0.28, my - mr * 0.28);
+                pb2.close();
+                if let Some(path2) = pb2.finish() {
+                    let mut paint = Paint::default();
+                    paint.set_color_rgba8(col.0, col.1, col.2, col.3);
+                    paint.anti_alias = true;
+                    pm.fill_path(&path2, &paint, FillRule::Winding, Transform::identity(), None);
                 }
             }
             "external" => {
@@ -5640,7 +6962,7 @@ impl IslandRenderer {
             (view_x0 - scroll_x, fl, fr)
         };
 
-        let feather = (24.0 * s).max(12.0);
+        let feather = (34.0 * s).max(16.0);
         let sweep_local = (full_w + feather * 1.15) * prog - feather * 0.45;
         let sweep_x = base_x + sweep_local;
         let baseline_f = cy * s + px_size * 0.34;
@@ -5868,6 +7190,193 @@ impl IslandRenderer {
     }
 }
 
+const IDLE_AMBIENT_RGB: (f32, f32, f32) = (68.0, 124.0, 228.0);
+const IDLE_RAW_RGB: (f32, f32, f32) = (178.0, 194.0, 255.0);
+
+#[inline(always)]
+fn step_color_linear(cur: (f32, f32, f32), target: (f32, f32, f32), k: f32) -> (f32, f32, f32) {
+    let blend = |a: f32, b: f32| -> f32 {
+        let a2 = (a / 255.0).clamp(0.0, 1.0).powi(2);
+        let b2 = (b / 255.0).clamp(0.0, 1.0).powi(2);
+        (a2 + (b2 - a2) * k).clamp(0.0, 1.0).sqrt() * 255.0
+    };
+    (
+        blend(cur.0, target.0),
+        blend(cur.1, target.1),
+        blend(cur.2, target.2),
+    )
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ThemeKind {
+    Obsidian,
+    Ambient,
+    Midnight,
+    Aurora,
+}
+
+struct IslandTheme {
+    kind: ThemeKind,
+    base_r: u8,
+    base_g: u8,
+    base_b: u8,
+    phase: f32,
+    lit: bool,
+    accent: (f32, f32, f32),
+    ambient_mix: f32,
+}
+
+#[inline(always)]
+fn lerp3(a: (f32, f32, f32), b: (f32, f32, f32), t: f32) -> (f32, f32, f32) {
+    let t = t.clamp(0.0, 1.0);
+    (
+        a.0 + (b.0 - a.0) * t,
+        a.1 + (b.1 - a.1) * t,
+        a.2 + (b.2 - a.2) * t,
+    )
+}
+
+/// Refines extracted album RGB so Ambient aura stays clean and never turns muddy gray.
+fn boost_vibrant(rgb: (u8, u8, u8)) -> (f32, f32, f32) {
+    let (r, g, b) = (rgb.0 as f32 / 255.0, rgb.1 as f32 / 255.0, rgb.2 as f32 / 255.0);
+    let max = r.max(g).max(b);
+    let min = r.min(g).min(b);
+    let mid = (r + g + b) * (1.0 / 3.0);
+    if max - min < 0.04 {
+        return (186.0, 204.0, 228.0); // Calm lunar-silver fallback for monochrome covers
+    }
+    let scale = (0.88 / max.max(0.28)).min(1.9);
+    let sat = 1.38;
+    (
+        ((mid + (r - mid) * sat) * scale * 255.0).clamp(0.0, 255.0),
+        ((mid + (g - mid) * sat) * scale * 255.0).clamp(0.0, 255.0),
+        ((mid + (b - mid) * sat) * scale * 255.0).clamp(0.0, 255.0),
+    )
+}
+
+impl IslandTheme {
+    fn from_name(
+        raw: &str,
+        ambient_accent: (f32, f32, f32),
+        ambient_mix: f32,
+        phase: f32,
+        lit: bool,
+    ) -> Self {
+        let kind = match crate::state::normalize_glass_theme(raw) {
+            "ambient" => ThemeKind::Ambient,
+            "midnight" => ThemeKind::Midnight,
+            "aurora" => ThemeKind::Aurora,
+            _ => ThemeKind::Obsidian,
+        };
+        let (base_r, base_g, base_b) = match kind {
+            ThemeKind::Obsidian => (0, 0, 0),
+            ThemeKind::Ambient => (4, 5, 8),
+            ThemeKind::Midnight => (4, 6, 12),
+            ThemeKind::Aurora => (4, 7, 10),
+        };
+        Self {
+            kind,
+            base_r,
+            base_g,
+            base_b,
+            phase,
+            lit,
+            accent: ambient_accent,
+            ambient_mix: ambient_mix.clamp(0.0, 1.0),
+        }
+    }
+
+    #[inline(always)]
+    fn sample_fill(&self, x: f32, y: f32, edge_t: f32) -> (u8, u8, u8) {
+        let p = self.phase * 0.45;
+        let breath = 0.88 + 0.16 * (p * 0.85).sin();
+        match self.kind {
+            ThemeKind::Obsidian => (0, 0, 0),
+            ThemeKind::Ambient => {
+                // Smoothly morphs between calm deep space-blue (idle) and lush album aura (playing)
+                // with zero hard cut when tracks start, stop, or change album art.
+                let m = self.ambient_mix;
+                let cx = (0.28 + 0.16 * (p * 0.55).sin()) * (1.0 - m)
+                    + (0.18 + 0.05 * p.cos()) * m;
+                let cy = (0.42 + 0.10 * (p * 0.42).cos()) * (1.0 - m)
+                    + (0.42 + 0.08 * p.sin()) * m;
+                let sx = 1.15 + 0.09 * m;
+                let sy = 1.15 - 0.01 * m;
+                let dx = (x - cx) * sx;
+                let dy = (y - cy) * sy;
+                let aura_amp = 0.34 + 0.10 * m;
+                let aura = (1.0 - (dx * dx + dy * dy)).max(0.0).powi(2) * aura_amp * breath;
+                let soft_wash = (1.0 - x * 0.78).clamp(0.14, 1.0) * edge_t * edge_t * (0.10 * m) * breath;
+                let w = aura + soft_wash;
+                (
+                    (self.base_r as f32 + self.accent.0 * w).min(255.0) as u8,
+                    (self.base_g as f32 + self.accent.1 * w).min(255.0) as u8,
+                    (self.base_b as f32 + self.accent.2 * w).min(255.0) as u8,
+                )
+            }
+            ThemeKind::Midnight => {
+                // Soft deep space-blue & twilight-indigo interior aura (zero neon border)
+                let dx1 = (x - (0.22 + 0.14 * (p * 0.50).sin())) * 1.18;
+                let dy1 = (y - (0.38 + 0.10 * (p * 0.40).cos())) * 1.15;
+                let dx2 = (x - (0.78 - 0.12 * (p * 0.42).cos())) * 1.25;
+                let dy2 = (y - (0.68 + 0.08 * (p * 0.50).sin())) * 1.20;
+                let w1 = (1.0 - (dx1 * dx1 + dy1 * dy1)).max(0.0).powi(2) * 0.36 * breath;
+                let w2 = (1.0 - (dx2 * dx2 + dy2 * dy2)).max(0.0).powi(2) * 0.24 * breath;
+                let c1 = (44.0, 104.0, 224.0); // Deep Apple sapphire
+                let c2 = (96.0, 82.0, 198.0);  // Muted twilight indigo
+                (
+                    (self.base_r as f32 + c1.0 * w1 + c2.0 * w2).min(255.0) as u8,
+                    (self.base_g as f32 + c1.1 * w1 + c2.1 * w2).min(255.0) as u8,
+                    (self.base_b as f32 + c1.2 * w1 + c2.2 * w2).min(255.0) as u8,
+                )
+            }
+            ThemeKind::Aurora => {
+                // Soft macOS dark wallpaper aura: deep ocean-teal drifting into soft slate-indigo (zero neon)
+                let dx1 = (x - (0.20 + 0.15 * (p * 0.48).cos())) * 1.15;
+                let dy1 = (y - (0.44 + 0.12 * (p * 0.52).sin())) * 1.15;
+                let dx2 = (x - (0.80 + 0.12 * (p * 0.38).sin())) * 1.22;
+                let dy2 = (y - (0.58 - 0.10 * (p * 0.46).cos())) * 1.18;
+                let w1 = (1.0 - (dx1 * dx1 + dy1 * dy1)).max(0.0).powi(2) * 0.38 * breath;
+                let w2 = (1.0 - (dx2 * dx2 + dy2 * dy2)).max(0.0).powi(2) * 0.26 * breath;
+                let c1 = (24.0, 158.0, 148.0); // Deep calm oceanic teal
+                let c2 = (82.0, 96.0, 208.0);  // Soft slate indigo
+                (
+                    (self.base_r as f32 + c1.0 * w1 + c2.0 * w2).min(255.0) as u8,
+                    (self.base_g as f32 + c1.1 * w1 + c2.1 * w2).min(255.0) as u8,
+                    (self.base_b as f32 + c1.2 * w1 + c2.2 * w2).min(255.0) as u8,
+                )
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn sample_rim(&self, x: f32, y: f32, d: f32, s: f32) -> (f32, f32, f32, f32) {
+        // Subtle, whisper-clean OLED glass hairline on every theme (ZERO harsh neon RGB borders!)
+        let rim = (1.0 - ((d + 0.65 * s).abs() / (1.05 * s))).clamp(0.0, 1.0);
+        let top_w = (1.0 - y * 0.55).clamp(0.45, 1.0);
+        match self.kind {
+            ThemeKind::Obsidian => {
+                (238.0, 242.0, 250.0, rim * top_w * if self.lit { 0.11 } else { 0.075 })
+            }
+            ThemeKind::Ambient => {
+                let neutral = (224.0, 232.0, 244.0);
+                let idle_rim = lerp3((140.0, 184.0, 248.0), neutral, 0.45);
+                let album_rim = lerp3(self.accent, neutral, (x * 0.80 + 0.20).clamp(0.0, 1.0));
+                let col = lerp3(idle_rim, album_rim, self.ambient_mix);
+                (col.0, col.1, col.2, rim * top_w * if self.lit { 0.24 } else { 0.16 })
+            }
+            ThemeKind::Midnight => {
+                let col = lerp3((132.0, 174.0, 248.0), (186.0, 198.0, 244.0), x);
+                (col.0, col.1, col.2, rim * top_w * if self.lit { 0.22 } else { 0.15 })
+            }
+            ThemeKind::Aurora => {
+                let col = lerp3((112.0, 206.0, 198.0), (168.0, 182.0, 244.0), x);
+                (col.0, col.1, col.2, rim * top_w * if self.lit { 0.22 } else { 0.15 })
+            }
+        }
+    }
+}
+
 fn extract_album_accent(album_rgba: &Option<(u32, u32, Vec<u8>)>) -> (u8, u8, u8) {
     let Some((w, h, data)) = album_rgba else {
         return (178, 194, 255);
@@ -6027,12 +7536,20 @@ fn sd_capsule(
     half_w: f32,
     half_h: f32,
     rad: f32,
+    ear_r: f32,
     notch: bool,
 ) -> f32 {
     let dx = (px - mid_x).abs();
     if notch && py < mid_y {
-        let side = dx - half_w;
         let top = py0 - py;
+        // Concave shoulder ears (inverted MacBook/Alcove fillets) blending seamlessly into the top bezel
+        if ear_r > 0.5 && py < py0 + ear_r && dx <= half_w + ear_r {
+            let ex = (half_w + ear_r) - dx;
+            let ey = (py0 + ear_r) - py;
+            let d_ear = ear_r - (ex * ex + ey * ey).sqrt();
+            return d_ear.max(top);
+        }
+        let side = dx - half_w;
         if side > 0.0 && top > 0.0 {
             (side * side + top * top).sqrt()
         } else {
@@ -6143,7 +7660,7 @@ fn composite_layer_clipped(
                     continue;
                 }
                 if !in_safe_y && !(in_inner_y && x >= safe_x0 && x < safe_x1) {
-                    let d = sd_capsule(x as f32 + 0.5, py, mid_x, mid_y, py0, half_w, half_h, rad, notch);
+                    let d = sd_capsule(x as f32 + 0.5, py, mid_x, mid_y, py0, half_w, half_h, rad, 0.0, notch);
                     if d >= -0.8 {
                         continue;
                     }
@@ -6172,7 +7689,7 @@ fn composite_layer_clipped(
                 let clip_q = if in_safe_y || (in_inner_y && x >= safe_x0 && x < safe_x1) {
                     256u32
                 } else {
-                    let d = sd_capsule(x as f32 + 0.5, py, mid_x, mid_y, py0, half_w, half_h, rad, notch);
+                    let d = sd_capsule(x as f32 + 0.5, py, mid_x, mid_y, py0, half_w, half_h, rad, 0.0, notch);
                     if d >= -0.3 {
                         continue;
                     }
@@ -6287,10 +7804,10 @@ mod tests {
         vm.media.position = 98.4;
         vm.media.duration = 307.0;
         vm.lyrics = vec![
-            LyricLine { seconds: 90.0, text: "Round your city, round the clock".into() },
-            LyricLine { seconds: 96.0, text: "Everybody needs you right here tonight".into() },
-            LyricLine { seconds: 102.0, text: "No, you can't make everybody equal".into() },
-            LyricLine { seconds: 107.0, text: "Although you got beaucoup family".into() },
+            LyricLine { seconds: 90.0, text: "Round your city, round the clock".into(), words: Vec::new() },
+            LyricLine { seconds: 96.0, text: "Everybody needs you right here tonight".into(), words: Vec::new() },
+            LyricLine { seconds: 102.0, text: "No, you can't make everybody equal".into(), words: Vec::new() },
+            LyricLine { seconds: 107.0, text: "Although you got beaucoup family".into(), words: Vec::new() },
         ];
         vm.lyric_active_idx = Some(1);
         vm.lyric_prev_idx = Some(0);
@@ -6385,5 +7902,44 @@ mod tests {
                 &mut hits,
             );
         }
+    }
+
+    #[test]
+    fn ambient_color_dissolves_smoothly_without_mid_skip_flash() {
+        let mut vm = IslandViewModel::new(UiConfig::default());
+        vm.media.available = true;
+        // Song A: vibrant red cover
+        let red_cover: Vec<u8> = [235u8, 42, 48, 255].repeat(64);
+        vm.album_rgba = Some((8, 8, red_cover));
+        vm.sync_album_accent_target(true);
+        let red_target = vm.ambient_accent_cur;
+        assert!(red_target.0 > red_target.2 + 80.0);
+
+        // Mid-skip cover gap (media.available = true, album_rgba = None) must NOT snap to idle blue
+        vm.album_rgba = None;
+        vm.sync_album_accent_target(false);
+        assert!(!vm.is_accent_transitioning());
+        assert_eq!(vm.ambient_accent_target, red_target);
+
+        // Song B: vibrant cyan cover arrives -> must smoothly interpolate, not 1-frame snap
+        let cyan_cover: Vec<u8> = [28u8, 210, 232, 255].repeat(64);
+        vm.album_rgba = Some((8, 8, cyan_cover));
+        vm.sync_album_accent_target(false);
+        assert!(vm.is_accent_transitioning());
+        let cyan_target = vm.ambient_accent_target;
+        assert!(cyan_target.2 > cyan_target.0 + 80.0);
+
+        // Single 16ms frame advances partially, not full snap
+        assert!(vm.advance_accent_anim(0.016));
+        assert!(vm.ambient_accent_cur.0 < red_target.0);
+        assert!(vm.ambient_accent_cur.0 > cyan_target.0);
+        assert!(vm.is_accent_transitioning());
+
+        // After ~1.8s of 16ms frames it settles cleanly to target
+        for _ in 0..120 {
+            vm.advance_accent_anim(0.016);
+        }
+        assert!(!vm.is_accent_transitioning());
+        assert_eq!(vm.ambient_accent_cur, cyan_target);
     }
 }

@@ -4,17 +4,21 @@ Luna Land is a native Dynamic Island for Windows 10 and Windows 11, written in p
 
 Download the Windows installer on the official website at [lunare.web.id/luna-land](https://lunare.web.id/luna-land).
 
-| Idle clock pill | Synced lyrics pill | Multi-language CJK lyrics |
+| Adaptive Ambient pill | Synced karaoke lyrics | Multi-language CJK lyrics |
 | :---: | :---: | :---: |
-| ![Idle Pill](docs/01-idle-pill.png) | ![Media Lyrics Pill](docs/02-media-pill.png) | ![Mandarin Lyrics Pill](docs/02g-mandarin-pill.png) |
+| ![Ambient Pill](docs/22-theme-ambient-pill.png) | ![Media Lyrics Pill](docs/02-media-pill.png) | ![Mandarin Lyrics Pill](docs/02g-mandarin-pill.png) |
 
-| Expanded music panel | Native desktop settings |
+| Music scrubber + word-by-word karaoke | Built-in BYOK AI Chatbot (`Alt+Shift+A`) |
 | :---: | :---: |
-| ![Expanded Music](docs/03-expanded-music.png) | ![Desktop App](docs/07-native-app-overview.png) |
+| ![Expanded Music](docs/25-music-scrubber-ambient-crimson.png) | ![AI Chatbot](docs/28-ai-chatbot-multiturn.png) |
+
+| Offline file convert & compress | Adaptive Ambient glass theme |
+| :---: | :---: |
+| ![File Convert](docs/29-controls-file-convert.png) | ![Ambient Theme](docs/19-theme-ambient-emerald.png) |
 
 ## Download
 
-The easiest way to install Luna Land is to grab the Windows x64 installer (around 1.28 MB) from [https://lunare.web.id/luna-land](https://lunare.web.id/luna-land). You can also browse past builds in [GitHub Releases](https://github.com/fibzzyy/luna-land/releases).
+The easiest way to install Luna Land is to grab the Windows x64 installer (around 1.45 MB) from [https://lunare.web.id/luna-land](https://lunare.web.id/luna-land). You can also browse past builds in [GitHub Releases](https://github.com/fibzzyy/luna-land/releases).
 
 ### Install via PowerShell
 
@@ -36,19 +40,27 @@ Most Dynamic Island apps on Windows wrap Electron, WebView2, or WPF and sit arou
 
 | Implementation | Idle Private RAM | Idle Working Set | Installer Size | Processes |
 | --- | ---: | ---: | ---: | ---: |
-| Luna Land v0.4.1 (Rust + Win32) | < 5.0 MB | ~1.1 MB | ~1.40 MB | 1 |
+| Luna Land v0.5.0 (Rust + Win32) | < 5.0 MB | ~1.1 MB | ~1.45 MB | 1 |
 | Typical WPF or WinUI 3 islands | 45 to 110 MB | 60 to 140 MB | 15 to 80 MB | 1 to 2 |
 | Typical Electron or WebView2 islands | 150 to 320 MB | 180 to 350 MB | 80 to 160 MB | 4 to 7 |
 
 ## What it does
 
-### Fluid island, smart idle clock, and fullscreen awareness
+### Fluid island, 4 signature themes, and smart idle clock
 
-The pill animates on a DWM VSync loop and automatically hides when you play a fullscreen game or watch fullscreen video (while Pomodoro focus timers keep running in the background). Double-clicking the pill switches it into a slim ultra-mini lip at the top edge so browser tabs stay easy to click. The idle clock supports an optional compact date display and ignores stale or abandoned browser `.crdownload`/`.part` files.
+The pill animates on a DWM VSync loop with 4 atmospheric zero-overhead themes (`Obsidian`, album-aura `Ambient`, deep `Midnight`, and soft `Aurora`; 0 KB extra RAM, 0% idle CPU, 144 Hz smooth). It automatically hides when you play a fullscreen game or watch fullscreen video (while Pomodoro focus timers keep running in the background). Double-clicking the pill switches it into a slim ultra-mini lip at the top edge so browser tabs stay easy to click. The idle clock supports an optional compact date display and ignores stale or abandoned browser `.crdownload`/`.part` files.
 
-### Live synced lyrics and real-time translation
+### Built-in BYOK AI Chatbot (`Alt+Shift+A`)
 
-Media controls hook straight into Windows SMTC events (Spotify, YouTube in Chrome or Edge, Apple Music, and local players) with an anti-timewarp playhead clock that stays locked across track changes, pauses, and seeks. Synced lyrics are matched by title, artist, album, and track duration via LRCLIB with automatic NetEase Cloud Music fallback, multi-version switching (`1/N`), persistent per-song timing offsets, optional real-time translation (`ID`/`EN`) with local disk caching, and native Windows GDI font fallback for Mandarin, Japanese, Korean, Thai, Arabic, and Cyrillic text.
+Press `Alt+Shift+A` anywhere in Windows (even in fullscreen) to open a native multi-turn AI chat right inside the island. Bring your own API key for **Gemini** (defaulting to ultra-fast `gemini-3.1-flash-lite-preview`), **Groq**, **OpenAI**, or **OpenRouter** over native WinHTTP with zero extra crates. Includes 10-turn conversation memory, 1-click clipboard actions (`Summarize`, `Translate`, `Explain`), masked key storage, and sanitized config export.
+
+### Offline File Convert & Compress
+
+Inside `Controls -> File`, convert and compress files 100% offline with crisp vector file-type icons: **Compress JPG** (45% / 70% / 88% quality), **To PNG**, **To WebP**, **Images to PDF** (multi-select), **PDF to JPG**, **Merge PDF**, **PDF to Word** (Word 2016+ Reflow or on-demand isolated `pdf2docx` child process), and **Doc/PPT to PDF**. Idle RAM stays under 5 MB because heavy conversion only runs on demand.
+
+### Word-by-word karaoke lyrics, interactive scrubber, and smooth track transitions
+
+Media controls hook straight into Windows SMTC events (Spotify, YouTube in Chrome or Edge, Apple Music, and local players) with an anti-timewarp playhead clock and a clickable/draggable **interactive music scrubber** with live time preview. Synced lyrics prioritize **NetEase YRC millisecond word-by-word karaoke timestamps** alongside LRCLIB consensus matching, multi-version switching (`1/N`), persistent per-song timing offsets, a `Baris | Karaoke` style toggle, optional real-time translation (`ID`/`EN`), smooth cover & color crossfades on track switch, and native Windows GDI font fallback for Mandarin, Japanese, Korean, Thai, Arabic, and Cyrillic text.
 
 ### Notifications tab and in-app update reminders
 
@@ -70,9 +82,13 @@ Switch between Speakers, Bluetooth TWS/Headsets, and Monitor HDMI audio in 1 cli
 
 Volume, brightness, charger status, and active browser downloads show inside the island instead of the stock Windows overlay. Expanding the controls tab gives you live CPU and RAM gauges, a quick ping test, mic mute, and power shortcuts.
 
-### AI agent bridge
+### AI agent bridge (MCP v2, 11 tools)
 
-Luna Land ships with a built-in MCP server (`--mcp`) and simple CLI commands so agents like Antigravity, Claude Code, or Cursor can drop finished builds straight into your Phone Transfer shelf or display live progress inside the island.
+Luna Land ships with a built-in MCP server (`--mcp`) and CLI shortcuts so agents like Antigravity, Claude Code, or Cursor can drop finished builds (`lunare_drop_file`), read incoming phone transfers & notes (`lunare_list_transfer`), push notes (`lunare_send_note`), show live task progress (`lunare_set_activity` / `lunare_clear_activity`), trigger notifications (`lunare_notify`), control Pomodoro timers (`lunare_timer`), control media/volume/mic mute (`lunare_media`), manage todos (`lunare_todo`), switch themes (`lunare_theme`), and read live app status (`lunare_get_status`).
+
+### Platform scope
+
+Luna Land is **Windows-first** (Windows 10 and 11 x64). An experimental **Linux** build (MPRIS / Wayland / X11) is planned on the `v0.6.0` roadmap. On **macOS**, native alternatives like Boring Notch and Alcove already integrate directly with the hardware notch.
 
 ## Documentation
 

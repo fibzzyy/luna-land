@@ -67,9 +67,11 @@ enum AppAction {
     GuideStep(u8),
     FinishGuide,
     SetShape(bool),
+    SetGlassTheme(&'static str),
     ToggleIslandPreview,
     ToggleAutoLyrics,
     ToggleLyricsTranslate,
+    ToggleLyricKaraoke,
     ToggleClockDate,
     ToggleDownloadsPill,
     ToggleAutoPeek,
@@ -288,25 +290,58 @@ impl AppRenderer {
             ny += ih + 4.0;
         }
 
-        let sup_y = h_log - 136.0;
-        let sup_h = 32.0;
-        let sup_hov = in_rect(vm.hover, ix, sup_y, iw, sup_h);
-        if sup_hov {
-            self.fill_rounded(pm, s, ix, sup_y, iw, sup_h, 9.0, C_SIDEBAR_HOV);
-        }
-        let sup_fg = if sup_hov { C_INK } else { C_MUTED };
-        self.draw_nav_icon(pm, s, 5, ix + 13.0, sup_y + sup_h * 0.5, sup_fg);
+        // Prominent GitHub Star + Trakteer Support cards in Desktop App sidebar
+        let gh_y = h_log - 186.0;
+        let gh_h = 36.0;
+        let gh_hov = in_rect(vm.hover, ix, gh_y, iw, gh_h);
+        self.fill_rounded(
+            pm,
+            s,
+            ix,
+            gh_y,
+            iw,
+            gh_h,
+            10.0,
+            if gh_hov { (36, 36, 40, 255) } else { (24, 24, 28, 255) },
+        );
         self.draw_text(
             pm,
             s,
-            if en { "Support" } else { "Trakteer" },
-            ix + 37.0,
-            sup_y + sup_h * 0.5,
-            iw - 48.0,
+            if en { "★ Star on GitHub" } else { "★ Star di GitHub" },
+            ix,
+            gh_y + gh_h * 0.5,
+            iw,
             12.4,
-            false,
-            sup_fg,
-            Align::Left,
+            true,
+            (255, 224, 102, 255),
+            Align::Center,
+        );
+        hits.push(Hit { x: ix, y: gh_y, w: iw, h: gh_h, action: AppAction::OpenGithubUrl });
+
+        let sup_y = h_log - 142.0;
+        let sup_h = 36.0;
+        let sup_hov = in_rect(vm.hover, ix, sup_y, iw, sup_h);
+        self.fill_rounded(
+            pm,
+            s,
+            ix,
+            sup_y,
+            iw,
+            sup_h,
+            10.0,
+            if sup_hov { (255, 114, 58, 255) } else { (238, 92, 42, 255) },
+        );
+        self.draw_text(
+            pm,
+            s,
+            if en { "♥ Support / Tip" } else { "♥ Trakteer Kopi" },
+            ix,
+            sup_y + sup_h * 0.5,
+            iw,
+            12.4,
+            true,
+            (255, 255, 255, 255),
+            Align::Center,
         );
         hits.push(Hit { x: ix, y: sup_y, w: iw, h: sup_h, action: AppAction::OpenSupportUrl });
 
@@ -463,8 +498,8 @@ impl AppRenderer {
         }
 
         let gy = sy + sh + 9.0;
-        let row_h = 35.0;
-        let rows: [(&str, &str, bool, AppAction); 9] = [
+        let row_h = 32.0;
+        let rows: [(&str, &str, bool, AppAction); 10] = [
             (
                 if en { "Island HUD" } else { "HUD Island" },
                 if en { "Volume, audio device, charger & brightness without Windows popup" } else { "Suara, perangkat audio, charger & kecerahan tanpa popup Windows" },
@@ -482,6 +517,12 @@ impl AppRenderer {
                 if en { "Show subtle translated line below synced lyrics (cached offline)" } else { "Tampilkan terjemahan halus di bawah lirik asing (ber-cache lokal)" },
                 vm.config.lyrics_translate,
                 AppAction::ToggleLyricsTranslate,
+            ),
+            (
+                if en { "Karaoke Lyric Sweep" } else { "Efek Karaoke Lirik" },
+                if en { "Sweep white highlight left-to-right across active line (off = crisp Apple line sync)" } else { "Sapuan warna putih kiri-ke-kanan di baris aktif (mati = sorot 1 baris bersih)" },
+                vm.config.lyric_karaoke,
+                AppAction::ToggleLyricKaraoke,
             ),
             (
                 if en { "Show Date in Clock Pill" } else { "Tanggal di Jam Idle" },
@@ -540,20 +581,41 @@ impl AppRenderer {
         }
 
         let fy = gy + gh + 9.0;
-        let fh = 84.0;
+        let fh = 124.0;
         self.fill_rounded(pm, s, x, fy, w, fh, 12.0, C_CARD);
         self.stroke_rounded(pm, s, x, fy, w, fh, 12.0, 1.0, C_BORDER);
 
-        self.draw_text(pm, s, if en { "Display Monitor" } else { "Layar Tampilan" }, x + 16.0, fy + 14.0, 260.0, 12.2, true, C_INK, Align::Left);
-        self.draw_text(pm, s, if en { "Multi-monitor placement · Voice Type: Alt+Shift+Space" } else { "Posisi multi-monitor · Ketik Suara: Alt+Shift+Space" }, x + 16.0, fy + 28.0, w - 180.0, 10.5, false, C_MUTED, Align::Left);
+        self.draw_text(pm, s, if en { "Island Theme" } else { "Tema Island" }, x + 16.0, fy + 14.0, 150.0, 12.2, true, C_INK, Align::Left);
+        self.draw_text(pm, s, if en { "4 signature styles · 0 KB RAM" } else { "4 gaya khas · 0 KB RAM" }, x + 16.0, fy + 28.0, 162.0, 10.2, false, C_MUTED, Align::Left);
+        self.draw_segmented(
+            pm,
+            s,
+            vm,
+            x + w - 316.0,
+            fy + 6.5,
+            300.0,
+            28.0,
+            &[
+                ("Obsidian", vm.config.glass_theme == "obsidian", AppAction::SetGlassTheme("obsidian")),
+                ("Ambient", vm.config.glass_theme == "ambient", AppAction::SetGlassTheme("ambient")),
+                ("Midnight", vm.config.glass_theme == "midnight", AppAction::SetGlassTheme("midnight")),
+                ("Aurora", vm.config.glass_theme == "aurora", AppAction::SetGlassTheme("aurora")),
+            ],
+            hits,
+        );
+
+        let f1y = fy + 41.0;
+        self.fill_rect(pm, s, x + 16.0, f1y, w - 32.0, 1.0, C_DIVIDER);
+        self.draw_text(pm, s, if en { "Display Monitor" } else { "Layar Tampilan" }, x + 16.0, f1y + 14.0, 260.0, 12.2, true, C_INK, Align::Left);
+        self.draw_text(pm, s, if en { "Multi-monitor placement · Voice Type: Alt+Shift+Space" } else { "Posisi multi-monitor · Ketik Suara: Alt+Shift+Space" }, x + 16.0, f1y + 28.0, w - 180.0, 10.5, false, C_MUTED, Align::Left);
         let mon_lbl = match vm.config.monitor_mode.as_str() {
             "cursor" => if en { "Follow Cursor".into() } else { "Ikuti Kursor".into() },
             "primary" => if en { "Primary".into() } else { "Utama".into() },
             n => format!("Monitor {n}"),
         };
-        self.draw_secondary_btn(pm, s, vm, x + w - 144.0, fy + 6.0, 128.0, 28.0, &mon_lbl, false, AppAction::CycleMonitorMode, hits);
+        self.draw_secondary_btn(pm, s, vm, x + w - 144.0, f1y + 6.5, 128.0, 28.0, &mon_lbl, false, AppAction::CycleMonitorMode, hits);
 
-        let f2y = fy + 42.0;
+        let f2y = fy + 82.0;
         self.fill_rect(pm, s, x + 16.0, f2y, w - 32.0, 1.0, C_DIVIDER);
         self.draw_text(pm, s, if en { "Focus Duration" } else { "Durasi Fokus" }, x + 16.0, f2y + 14.0, 260.0, 12.2, true, C_INK, Align::Left);
         self.draw_text(pm, s, if en { "Pomodoro timer in Dynamic Island" } else { "Timer Pomodoro di Dynamic Island" }, x + 16.0, f2y + 28.0, 280.0, 10.5, false, C_MUTED, Align::Left);
@@ -1081,15 +1143,15 @@ impl AppRenderer {
         self.fill_rounded(pm, s, x, c1y, w, c1h, 12.0, C_CARD);
         self.stroke_rounded(pm, s, x, c1y, w, c1h, 12.0, 1.0, C_BORDER);
 
-        self.draw_text(pm, s, "Model Context Protocol (MCP)", x + 18.0, c1y + 24.0, w - 180.0, 13.8, true, C_INK, Align::Left);
+        self.draw_text(pm, s, "Model Context Protocol (MCP v2 · 11 Tools)", x + 18.0, c1y + 24.0, w - 180.0, 13.6, true, C_INK, Align::Left);
         self.draw_text(
             pm,
             s,
-            if en { "Let Antigravity, Claude Code, or Cursor drop builds straight to your phone." } else { "Biarkan Antigravity, Claude Code, atau Cursor menaruh file hasil ke HP." },
+            if en { "Drop files, read phone notes, control timer/media/volume, todos, and live status." } else { "Kirim file, baca catatan HP, kontrol timer/media/volume, todo, dan cek status live." },
             x + 18.0,
             c1y + 42.0,
             w - 180.0,
-            11.4,
+            11.0,
             false,
             C_MUTED,
             Align::Left,
@@ -1140,40 +1202,44 @@ impl AppRenderer {
         }
 
         let c2y = c1y + c1h + 14.0;
-        let c2h = 204.0;
+        let c2h = 212.0;
         self.fill_rounded(pm, s, x, c2y, w, c2h, 12.0, C_CARD);
         self.stroke_rounded(pm, s, x, c2y, w, c2h, 12.0, 1.0, C_BORDER);
 
-        self.draw_text(pm, s, if en { "CLI Shortcuts" } else { "Perintah Terminal Cepat" }, x + 18.0, c2y + 24.0, 260.0, 13.5, true, C_INK, Align::Left);
-        self.draw_text(pm, s, if en { "Click any row to copy" } else { "Klik baris untuk menyalin" }, x + w - 180.0, c2y + 24.0, 162.0, 11.0, false, C_FAINT, Align::Right);
+        self.draw_text(pm, s, if en { "CLI Shortcuts" } else { "Perintah Terminal Cepat" }, x + 18.0, c2y + 22.0, 260.0, 13.5, true, C_INK, Align::Left);
+        self.draw_text(pm, s, if en { "Click any row to copy" } else { "Klik baris untuk menyalin" }, x + w - 180.0, c2y + 22.0, 162.0, 11.0, false, C_FAINT, Align::Right);
 
-        let cmds: [(&str, &str); 3] = [
+        let cmds: [(&str, &str); 4] = [
             (
                 "luna-land send ./build.apk --open",
-                if en { "Stage file to Phone Transfer and open QR immediately" } else { "Taruh file ke Transfer HP lalu buka QR otomatis" },
+                if en { "Stage file to Phone Transfer and open QR" } else { "Taruh file ke Transfer HP lalu buka QR" },
             ),
             (
                 "luna-land status -t \"Building\" -p 70",
                 if en { "Show live progress pill inside Dynamic Island" } else { "Tampilkan progres live di Dynamic Island" },
             ),
             (
-                "luna-land toast -t \"Agent\" \"Build ready\"",
-                if en { "Send a compact notification toast to the Island" } else { "Kirim notifikasi singkat ke Dynamic Island" },
+                "luna-land timer start -m 25",
+                if en { "Start Pomodoro timer or use media/volume" } else { "Mulai timer fokus atau kontrol media/volume" },
+            ),
+            (
+                "luna-land todo add -t \"Fix issue\"",
+                if en { "Add task to Luna Land Todo (syncs live)" } else { "Tambah tugas ke Todo Luna Land (sinkron live)" },
             ),
         ];
 
         for (i, (cmd, desc)) in cmds.into_iter().enumerate() {
-            let ry = c2y + 44.0 + i as f32 * 52.0;
-            if in_rect(vm.hover, x, ry, w, 52.0) {
-                self.fill_rounded(pm, s, x + 4.0, ry + 3.0, w - 8.0, 46.0, 8.0, C_ROW_HOV);
+            let ry = c2y + 38.0 + i as f32 * 42.0;
+            if in_rect(vm.hover, x, ry, w, 42.0) {
+                self.fill_rounded(pm, s, x + 4.0, ry + 2.0, w - 8.0, 38.0, 8.0, C_ROW_HOV);
             }
             if i > 0 {
                 self.fill_rect(pm, s, x + 18.0, ry, w - 36.0, 1.0, C_DIVIDER);
             }
-            self.draw_text(pm, s, cmd, x + 18.0, ry + 18.0, w - 110.0, 12.2, true, C_INK, Align::Left);
-            self.draw_text(pm, s, desc, x + 18.0, ry + 35.0, w - 110.0, 11.0, false, C_MUTED, Align::Left);
-            self.draw_chip_btn(pm, s, vm, x + w - 70.0, ry + 13.0, 52.0, 26.0, if en { "Copy" } else { "Salin" }, false, AppAction::CopyText(cmd.into()), hits);
-            hits.push(Hit { x, y: ry, w: w - 80.0, h: 52.0, action: AppAction::CopyText(cmd.into()) });
+            self.draw_text(pm, s, cmd, x + 18.0, ry + 15.0, w - 110.0, 11.6, true, C_INK, Align::Left);
+            self.draw_text(pm, s, desc, x + 18.0, ry + 29.0, w - 110.0, 10.6, false, C_MUTED, Align::Left);
+            self.draw_chip_btn(pm, s, vm, x + w - 70.0, ry + 8.0, 52.0, 26.0, if en { "Copy" } else { "Salin" }, false, AppAction::CopyText(cmd.into()), hits);
+            hits.push(Hit { x, y: ry, w: w - 80.0, h: 42.0, action: AppAction::CopyText(cmd.into()) });
         }
     }
 
@@ -1241,16 +1307,16 @@ impl AppRenderer {
         self.fill_rounded(pm, s, x, c2y, w, c2h, 12.0, C_CARD);
         self.stroke_rounded(pm, s, x, c2y, w, c2h, 12.0, 1.0, C_BORDER);
 
-        self.draw_text(pm, s, "GitHub Open Source", x + 18.0, c2y + 19.0, 280.0, 12.8, true, C_INK, Align::Left);
-        self.draw_text(pm, s, if en { "Star the repo or report an issue on GitHub" } else { "Beri Star atau laporkan bug di GitHub" }, x + 18.0, c2y + 36.0, 300.0, 11.2, false, C_MUTED, Align::Left);
-        self.draw_secondary_btn(pm, s, vm, x + w - 186.0, c2y + 11.0, 82.0, 32.0, if en { "Star" } else { "Beri Star" }, false, AppAction::OpenGithubUrl, hits);
-        self.draw_secondary_btn(pm, s, vm, x + w - 98.0, c2y + 11.0, 80.0, 32.0, if en { "Report" } else { "Lapor Bug" }, false, AppAction::OpenGithubIssuesUrl, hits);
+        self.draw_text(pm, s, "GitHub Open Source", x + 18.0, c2y + 19.0, 260.0, 13.2, true, C_INK, Align::Left);
+        self.draw_text(pm, s, if en { "Star the repo or report an issue on GitHub" } else { "Beri Star atau laporkan bug di GitHub" }, x + 18.0, c2y + 37.0, 280.0, 11.4, false, C_MUTED, Align::Left);
+        self.draw_primary_btn(pm, s, vm, x + w - 216.0, c2y + 9.0, 116.0, 36.0, 9.0, "★ Star GitHub", AppAction::OpenGithubUrl, hits);
+        self.draw_secondary_btn(pm, s, vm, x + w - 92.0, c2y + 9.0, 74.0, 36.0, if en { "Issue" } else { "Lapor" }, false, AppAction::OpenGithubIssuesUrl, hits);
 
         let r1y = c2y + row_h;
         self.fill_rect(pm, s, x + 18.0, r1y, w - 36.0, 1.0, C_DIVIDER);
-        self.draw_text(pm, s, if en { "Support Developer" } else { "Trakteer Developer" }, x + 18.0, r1y + 19.0, 300.0, 12.8, true, C_INK, Align::Left);
-        self.draw_text(pm, s, "sociabuzz.com/aezrayt/tribe", x + 18.0, r1y + 36.0, 300.0, 11.2, false, C_MUTED, Align::Left);
-        self.draw_secondary_btn(pm, s, vm, x + w - 116.0, r1y + 11.0, 98.0, 32.0, if en { "Support" } else { "Trakteer" }, false, AppAction::OpenSupportUrl, hits);
+        self.draw_text(pm, s, if en { "Support Developer" } else { "Trakteer Developer" }, x + 18.0, r1y + 19.0, 280.0, 13.2, true, C_INK, Align::Left);
+        self.draw_text(pm, s, "sociabuzz.com/aezrayt/tribe", x + 18.0, r1y + 37.0, 280.0, 11.4, false, C_MUTED, Align::Left);
+        self.draw_primary_btn(pm, s, vm, x + w - 154.0, r1y + 9.0, 136.0, 36.0, 9.0, if en { "♥ Support / Tip" } else { "♥ Trakteer Kopi" }, AppAction::OpenSupportUrl, hits);
 
         let r2y = r1y + row_h;
         self.fill_rect(pm, s, x + 18.0, r2y, w - 36.0, 1.0, C_DIVIDER);
@@ -1855,6 +1921,8 @@ mod host {
         pending_drag: Option<(String, String, f32, f32)>,
     }
 
+    static APP_OPENING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
     pub fn open_or_focus(app: Shared) {
         let existing = OPEN_HWND.load(Ordering::SeqCst) as HWND;
         if !existing.is_null() {
@@ -1867,8 +1935,15 @@ mod host {
             }
             return;
         }
+        if APP_OPENING
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            return;
+        }
         std::thread::spawn(move || {
             run_app_window(app);
+            APP_OPENING.store(false, Ordering::SeqCst);
             trim_working_set();
             std::thread::sleep(std::time::Duration::from_millis(350));
             trim_working_set();
@@ -2090,7 +2165,20 @@ mod host {
         }
 
         fn save_cfg(&mut self) {
-            *self.app.config.lock().unwrap() = self.vm.config.clone();
+            // Preserve Island-managed AI & pairing secrets so toggling Desktop App settings never wipes them
+            {
+                let mut guard = self.app.config.lock().unwrap_or_else(|e| e.into_inner());
+                if self.vm.config.ai_api_key.is_empty() && !guard.ai_api_key.is_empty() {
+                    self.vm.config.ai_api_key = guard.ai_api_key.clone();
+                }
+                if !guard.ai_provider.is_empty() {
+                    self.vm.config.ai_provider = guard.ai_provider.clone();
+                }
+                if !guard.ai_model.is_empty() {
+                    self.vm.config.ai_model = guard.ai_model.clone();
+                }
+                *guard = self.vm.config.clone();
+            }
             let _ = self.vm.config.save(&self.app.directory);
         }
 
@@ -2128,6 +2216,10 @@ mod host {
                     self.vm.config.notch_mode = notch;
                     self.save_cfg();
                 }
+                AppAction::SetGlassTheme(theme) => {
+                    self.vm.config.glass_theme = crate::state::normalize_glass_theme(theme).into();
+                    self.save_cfg();
+                }
                 AppAction::ToggleIslandPreview => crate::island_win::toggle_island_from_app(),
                 AppAction::ToggleAutoLyrics => {
                     self.vm.config.auto_lyrics = !self.vm.config.auto_lyrics;
@@ -2135,6 +2227,10 @@ mod host {
                 }
                 AppAction::ToggleLyricsTranslate => {
                     self.vm.config.lyrics_translate = !self.vm.config.lyrics_translate;
+                    self.save_cfg();
+                }
+                AppAction::ToggleLyricKaraoke => {
+                    self.vm.config.lyric_karaoke = !self.vm.config.lyric_karaoke;
                     self.save_cfg();
                 }
                 AppAction::ToggleClockDate => {
@@ -2445,6 +2541,18 @@ mod host {
                         if let Ok(raw) = std::fs::read_to_string(p) {
                             if let Ok(mut cfg) = serde_json::from_str::<UiConfig>(&raw) {
                                 cfg.normalize();
+                                if cfg.ai_api_key.trim().is_empty() {
+                                    cfg.ai_api_key = self.vm.config.ai_api_key.clone();
+                                }
+                                if cfg.saved_pairing_key.trim().is_empty() {
+                                    cfg.saved_pairing_key = self.vm.config.saved_pairing_key.clone();
+                                }
+                                if cfg.saved_direct_ssid.trim().is_empty() {
+                                    cfg.saved_direct_ssid = self.vm.config.saved_direct_ssid.clone();
+                                }
+                                if cfg.saved_direct_pass.trim().is_empty() {
+                                    cfg.saved_direct_pass = self.vm.config.saved_direct_pass.clone();
+                                }
                                 self.vm.config = cfg;
                                 self.save_cfg();
                                 self.toast(if en { "Backup restored." } else { "Cadangan diterapkan." });
@@ -2454,7 +2562,8 @@ mod host {
                 }
                 AppAction::ExportJson => {
                     if let Some(dest) = pick_save_file(self.hwnd, "Export Luna Land JSON", "LunaLand.json", &[("JSON (*.json)", "*.json")]) {
-                        if let Ok(bytes) = serde_json::to_vec_pretty(&self.vm.config) {
+                        let safe_cfg = self.vm.config.export_sanitized();
+                        if let Ok(bytes) = serde_json::to_vec_pretty(&safe_cfg) {
                             if std::fs::write(dest, bytes).is_ok() {
                                 self.toast(if en { "Backup exported." } else { "Cadangan tersimpan." });
                             }

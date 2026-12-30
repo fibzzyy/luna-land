@@ -268,14 +268,17 @@ mod imp {
             if count == 0 {
                 return Ok(false);
             }
+            let mut any_ok = false;
             for i in 0..count {
                 if let Ok(device) = collection.Item(i) {
                     if let Ok(vol) = device.Activate::<IAudioEndpointVolume>(CLSCTX_ALL, None) {
-                        let _ = vol.SetMute(mute, std::ptr::null());
+                        if vol.SetMute(mute, std::ptr::null()).is_ok() {
+                            any_ok = true;
+                        }
                     }
                 }
             }
-            Ok(true)
+            Ok(any_ok)
         }
     }
 
@@ -329,18 +332,41 @@ mod imp {
     }
 
     pub fn step_master_volume(delta: f32) -> Option<(f32, bool)> {
+        if !delta.is_finite() {
+            return None;
+        }
         let _com = ComGuard::acquire();
         let vol = default_render_volume()?;
         unsafe {
             let cur = vol.GetMasterVolumeLevelScalar().ok()?;
             let next = ((cur + delta) * 50.0).round() / 50.0;
             let next = next.clamp(0.0, 1.0);
-            let _ = vol.SetMasterVolumeLevelScalar(next, std::ptr::null());
+            vol.SetMasterVolumeLevelScalar(next, std::ptr::null()).ok()?;
             let mut muted = vol.GetMute().ok().is_some_and(|b| b.as_bool());
             if delta > 0.0 && muted && next > 0.0 {
-                let _ = vol.SetMute(false, std::ptr::null());
-                muted = false;
+                if vol.SetMute(false, std::ptr::null()).is_ok() {
+                    muted = false;
+                }
             }
+            Some((next, muted || next <= 0.001))
+        }
+    }
+
+    pub fn set_master_volume(scalar: f32) -> Option<(f32, bool)> {
+        if !scalar.is_finite() {
+            return None;
+        }
+        let _com = ComGuard::acquire();
+        let vol = default_render_volume()?;
+        unsafe {
+            let next = scalar.clamp(0.0, 1.0);
+            vol.SetMasterVolumeLevelScalar(next, std::ptr::null()).ok()?;
+            let muted = if next > 0.001 {
+                let _ = vol.SetMute(false, std::ptr::null());
+                false
+            } else {
+                vol.GetMute().ok().is_some_and(|b| b.as_bool())
+            };
             Some((next, muted || next <= 0.001))
         }
     }
@@ -351,7 +377,7 @@ mod imp {
         unsafe {
             let cur_mute = vol.GetMute().ok()?.as_bool();
             let next_mute = !cur_mute;
-            let _ = vol.SetMute(next_mute, std::ptr::null());
+            vol.SetMute(next_mute, std::ptr::null()).ok()?;
             let level = vol.GetMasterVolumeLevelScalar().unwrap_or(0.0).clamp(0.0, 1.0);
             Some((level, next_mute))
         }
@@ -361,7 +387,8 @@ mod imp {
 #[cfg(windows)]
 pub use imp::{
     current_default_audio_output, get_master_volume, is_mic_muted, list_audio_outputs,
-    set_default_audio_output, set_mic_mute, step_master_volume, toggle_master_mute,
+    set_default_audio_output, set_master_volume, set_mic_mute, step_master_volume,
+    toggle_master_mute,
 };
 
 #[cfg(not(windows))]
@@ -390,6 +417,10 @@ pub fn get_master_volume() -> Option<(f32, bool)> {
 }
 #[cfg(not(windows))]
 pub fn step_master_volume(_delta: f32) -> Option<(f32, bool)> {
+    None
+}
+#[cfg(not(windows))]
+pub fn set_master_volume(_scalar: f32) -> Option<(f32, bool)> {
     None
 }
 #[cfg(not(windows))]

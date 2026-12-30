@@ -1,8 +1,9 @@
 #[cfg(windows)]
 mod imp {
+    use crate::APP_VERSION;
     use std::collections::HashMap;
     use std::ffi::c_void;
-    use std::path::{Path, PathBuf};
+    use std::path::PathBuf;
     use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
     use std::sync::mpsc::{self, Receiver, Sender};
     use std::sync::{Arc, Condvar, Mutex};
@@ -31,8 +32,8 @@ mod imp {
         DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
     };
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-        GetKeyState, MOD_ALT, MOD_NOREPEAT, MOD_SHIFT, RegisterHotKey, SetFocus, TME_LEAVE,
-        TRACKMOUSEEVENT, TrackMouseEvent, UnregisterHotKey,
+        GetKeyState, MOD_ALT, MOD_NOREPEAT, MOD_SHIFT, RegisterHotKey, ReleaseCapture, SetCapture,
+        SetFocus, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, UnregisterHotKey,
     };
     use windows_sys::Win32::UI::Shell::{
         DragAcceptFiles, DragFinish, DragQueryFileW, HDROP, NIF_ICON, NIF_MESSAGE, NIF_TIP,
@@ -65,7 +66,10 @@ mod imp {
         fn DwmFlush() -> i32;
     }
 
-    use crate::agent_bridge::{AgentCommand, drain_queue, mcp_config_snippet};
+    use crate::agent_bridge::{
+        AgentCommand, AgentStatusActivity, AgentStatusMedia, AgentStatusSnapshot, AgentStatusTimer,
+        drain_queue, mcp_config_snippet, write_status_snapshot,
+    };
     use crate::island_ui::{
         ACTIVE_W, Action, AgentActivity, CanvasMode, DownloadView, HitTarget, HudKind,
         IslandRenderer, IslandViewModel, LYRIC_PILL_TR_H, MINI_ACTIVE_H, MINI_ACTIVE_W,
@@ -125,6 +129,7 @@ mod imp {
     const LLKHF_INJECTED: u32 = 0x0000_0010;
 
     const HOTKEY_VOICE: i32 = 1;
+    const HOTKEY_AI: i32 = 2;
     const PBT_APMRESUMESUSPEND: u32 = 0x0007;
     const PBT_APMRESUMEAUTOMATIC: u32 = 0x0012;
 
@@ -206,6 +211,8 @@ mod imp {
         VoiceInstallProgress(u8, String),
         VoiceInstallDone(Result<(), String>),
         VoiceTranscribed(Result<String, String>),
+        ConvertDone(Result<crate::file_tools::ConvertResult, String>),
+        AiDone(u64, Result<String, String>),
     }
 
     struct Host {
@@ -283,11 +290,15 @@ mod imp {
         expanded_at: Instant,
         last_click: Option<(Instant, i32, i32)>,
         pending_file_drag: Option<(String, String, f32, f32)>,
+        scrub_drag: Option<(f32, f32)>,
         target_monitor: MonitorRect,
         last_audio_device_id: Option<String>,
         voice_recorder: Option<VoiceRecorder>,
         voice_started_at: Option<Instant>,
         voice_hotkey_registered: bool,
+        ai_hotkey_registered: bool,
+        ai_req_seq: u64,
+        lyric_refetch_count: u8,
     }
 
     pub fn notify_agent_ipc() {
@@ -364,6 +375,12 @@ mod imp {
         let monitors = enumerate_monitors();
         let initial_mon = resolve_target_monitor(&cfg.monitor_mode, None);
         let mut vm = IslandViewModel::new(cfg);
+        let clips_path = app.directory.join("clips.json");
+        if let Ok(raw) = std::fs::read_to_string(&clips_path) {
+            if let Ok(saved) = serde_json::from_str::<Vec<String>>(&raw) {
+                vm.clips = saved.into_iter().take(200).collect();
+            }
+        }
         vm.monitor_count = monitors.len().max(1);
         vm.voice_ai_ready = is_local_ai_ready(&app.directory);
         vm.audio_outputs = win_audio::list_audio_outputs();
@@ -455,11 +472,15 @@ mod imp {
             expanded_at: Instant::now(),
             last_click: None,
             pending_file_drag: None,
+            scrub_drag: None,
             target_monitor: initial_mon,
             last_audio_device_id: initial_audio_id,
             voice_recorder: None,
             voice_started_at: None,
             voice_hotkey_registered: false,
+            ai_hotkey_registered: false,
+            ai_req_seq: 0,
+            lyric_refetch_count: 0,
         });
 
         host.sync_library_from_shared(false);
@@ -575,8 +596,11 @@ mod imp {
             h.prev_charging = Some(h.vm.battery_charging);
             h.voice_hotkey_registered =
                 RegisterHotKey(hwnd, HOTKEY_VOICE, MOD_ALT | MOD_SHIFT | MOD_NOREPEAT, 0x20) != 0;
+            h.ai_hotkey_registered =
+                RegisterHotKey(hwnd, HOTKEY_AI, MOD_ALT | MOD_SHIFT | MOD_NOREPEAT, 0x41) != 0;
             h.add_tray_icon(hinst);
             h.drain_agent_queue();
+            h.write_agent_status();
             h.update_peek_state();
             h.paint();
             ShowWindow(hwnd, SW_SHOWNOACTIVATE);
@@ -585,7 +609,7 @@ mod imp {
             SetTimer(hwnd, TIMER_PEEK, 320, None);
             SetTimer(hwnd, TIMER_TRIM, 1500, None);
             SetTimer(hwnd, TIMER_AUTO_UPDATE, 12_000, None);
-            if !h.vm.config.onboarded {
+            if !h.vm.config.onboarded || h.vm.config.last_seen_version != APP_VERSION {
                 SetTimer(hwnd, TIMER_TOUR_START, 750, None);
             }
             if open_app_on_start {
@@ -618,6 +642,9 @@ mod imp {
             }
             if reclaimed.voice_hotkey_registered {
                 let _ = UnregisterHotKey(reclaimed.hwnd, HOTKEY_VOICE);
+            }
+            if reclaimed.ai_hotkey_registered {
+                let _ = UnregisterHotKey(reclaimed.hwnd, HOTKEY_AI);
             }
             reclaimed.voice_recorder = None;
             crate::shared::stop_phone_server(&reclaimed.app);
@@ -771,18 +798,29 @@ mod imp {
 
         fn release_dib_cache(&mut self) {
             unsafe {
-                if !self.dib_bmp.is_null() {
-                    DeleteObject(self.dib_bmp);
-                    self.dib_bmp = std::ptr::null_mut();
-                }
+                // DeleteDC BEFORE DeleteObject so the DIB bitmap is never deleted while selected into a DC
                 if !self.dib_dc.is_null() {
                     DeleteDC(self.dib_dc);
                     self.dib_dc = std::ptr::null_mut();
+                }
+                if !self.dib_bmp.is_null() {
+                    DeleteObject(self.dib_bmp);
+                    self.dib_bmp = std::ptr::null_mut();
                 }
                 self.dib_bits = std::ptr::null_mut();
                 self.dib_w = 0;
                 self.dib_h = 0;
                 self.renderer.reset_dirty_rect();
+            }
+        }
+
+        fn cancel_scrub_drag(&mut self, release_capture: bool) {
+            if self.scrub_drag.take().is_some() {
+                self.vm.scrub_preview_ratio = None;
+                if release_capture {
+                    unsafe { ReleaseCapture() };
+                }
+                self.renderer.invalidate_expanded();
             }
         }
 
@@ -837,6 +875,7 @@ mod imp {
                 self.last_anim = Instant::now();
                 self.ensure_anim_timer(true);
             } else {
+                self.cancel_scrub_drag(true);
                 self.vm.pinned = false;
                 self.vm.focused_field = None;
                 self.set_keyboard_active(false);
@@ -1248,6 +1287,55 @@ mod imp {
             }
         }
 
+        fn write_agent_status(&self) {
+            let (vol, muted) = match win_audio::get_master_volume() {
+                Some((v, m)) => (Some((v * 100.0).round() as u8), Some(m)),
+                None => (None, None),
+            };
+            let mic_muted = win_audio::is_mic_muted();
+            let (files_count, notes_count, paired) = {
+                let lib = self.app.library.lock().unwrap();
+                (lib.files.len(), lib.notes.len(), lib.pairing.is_some())
+            };
+            let snap = AgentStatusSnapshot {
+                version: crate::updater::APP_VERSION.into(),
+                updated_at_epoch: now_unix_epoch(),
+                paired,
+                direct_ap_active: crate::shared::current_direct_ap(&self.app).is_some(),
+                expanded: self.vm.expanded,
+                active_activity: self.vm.agent_activity.as_ref().map(|a| AgentStatusActivity {
+                    title: a.title.clone(),
+                    detail: a.detail.clone(),
+                    progress: a.progress,
+                }),
+                timer: AgentStatusTimer {
+                    running: self.vm.timer_running,
+                    is_break: self.vm.timer_is_break,
+                    remaining_sec: self.vm.timer_seconds,
+                    focus_minutes: self.vm.config.focus_minutes,
+                },
+                media: AgentStatusMedia {
+                    available: self.vm.media.available,
+                    title: self.vm.media.title.clone(),
+                    artist: self.vm.media.artist.clone(),
+                    album: self.vm.media.album.clone(),
+                    app: crate::win_media::clean_app_name(&self.vm.media.app),
+                    playing: self.vm.media.playing,
+                    position_sec: self.vm.media.position,
+                    duration_sec: self.vm.media.duration,
+                },
+                volume_pct: vol,
+                muted,
+                mic_muted,
+                todo_total: self.vm.config.todos.len(),
+                todo_done: self.vm.config.todos.iter().filter(|t| t.done).count(),
+                transfer_files_count: files_count,
+                notes_count,
+                glass_theme: self.vm.config.glass_theme.clone(),
+            };
+            let _ = write_status_snapshot(&self.app.directory, &snap);
+        }
+
         fn drain_agent_queue(&mut self) {
             let cmds = drain_queue(&self.app.directory);
             if cmds.is_empty() {
@@ -1261,22 +1349,70 @@ mod imp {
                         message,
                         open_transfer,
                     } => {
-                        let p = Path::new(&path);
-                        if p.is_file() {
-                            let auto_share = self.vm.pairing_key.is_some();
-                            if let Ok(entry) = add_local_file(&self.app, p, auto_share) {
-                                self.sync_library_from_shared(false);
-                                if open_transfer {
-                                    self.open_tab(Tab::Transfer, true);
-                                }
-                                let body = message.unwrap_or_else(|| {
-                                    if en {
-                                        format!("{} ready in Phone Transfer", entry.name)
-                                    } else {
-                                        format!("{} siap dikirim ke HP", entry.name)
+                        let p = PathBuf::from(&path);
+                        if let Ok(meta) = std::fs::metadata(&p) {
+                            if meta.is_file() {
+                                if meta.len() > crate::shared::MAX_LOCAL_FILE_BYTES {
+                                    self.show_toast(
+                                        "AI",
+                                        "AI Agent",
+                                        if en {
+                                            "File exceeds 4 GB transfer limit"
+                                        } else {
+                                            "File melebihi batas transfer 4 GB"
+                                        },
+                                    );
+                                } else if meta.len() > 32 * 1024 * 1024 {
+                                    // Copy large files off the UI thread so animations never hitch
+                                    let app_bg = Arc::clone(&self.app);
+                                    let auto_share = self.vm.pairing_key.is_some();
+                                    let msg_bg = message.clone();
+                                    std::thread::spawn(move || {
+                                        let res = add_local_file(&app_bg, &p, auto_share);
+                                        let body = match res {
+                                            Ok(entry) => msg_bg.unwrap_or_else(|| {
+                                                if en {
+                                                    format!("{} ready in Phone Transfer", entry.name)
+                                                } else {
+                                                    format!("{} siap dikirim ke HP", entry.name)
+                                                }
+                                            }),
+                                            Err(e) => format!("Transfer failed: {e}"),
+                                        };
+                                        let _ = crate::agent_bridge::enqueue_command(
+                                            &app_bg.directory,
+                                            &AgentCommand::ReloadConfig,
+                                        );
+                                        let _ = crate::agent_bridge::enqueue_command(
+                                            &app_bg.directory,
+                                            &AgentCommand::Notify {
+                                                title: "AI Agent".into(),
+                                                body,
+                                                open_tab: if open_transfer {
+                                                    Some("transfer".into())
+                                                } else {
+                                                    None
+                                                },
+                                            },
+                                        );
+                                    });
+                                } else {
+                                    let auto_share = self.vm.pairing_key.is_some();
+                                    if let Ok(entry) = add_local_file(&self.app, &p, auto_share) {
+                                        self.sync_library_from_shared(false);
+                                        if open_transfer {
+                                            self.open_tab(Tab::Transfer, true);
+                                        }
+                                        let body = message.unwrap_or_else(|| {
+                                            if en {
+                                                format!("{} ready in Phone Transfer", entry.name)
+                                            } else {
+                                                format!("{} siap dikirim ke HP", entry.name)
+                                            }
+                                        });
+                                        self.show_toast("AI", "AI Agent", &body);
                                     }
-                                });
-                                self.show_toast("AI", "AI Agent", &body);
+                                }
                             }
                         }
                     }
@@ -1322,8 +1458,151 @@ mod imp {
                     AgentCommand::Toast { title, body } => {
                         self.show_toast("AI", &title, &body);
                     }
+                    AgentCommand::Notify {
+                        title,
+                        body,
+                        open_tab,
+                    } => {
+                        if let Some(tab_name) = open_tab.as_deref() {
+                            let tab = match tab_name {
+                                "music" => Some(Tab::Music),
+                                "notifications" => Some(Tab::Notifications),
+                                "transfer" => Some(Tab::Transfer),
+                                "focus" => Some(Tab::Focus),
+                                "capture" => Some(Tab::Capture),
+                                "controls" => Some(Tab::Controls),
+                                "ai" => Some(Tab::Ai),
+                                "settings" => Some(Tab::Settings),
+                                _ => None,
+                            };
+                            if let Some(t) = tab {
+                                self.open_tab(t, true);
+                            }
+                        }
+                        self.show_toast("AI", &title, &body);
+                    }
+                    AgentCommand::Timer {
+                        action,
+                        minutes,
+                        message,
+                    } => {
+                        match action.as_str() {
+                            "set" => {
+                                if let Some(m) = minutes {
+                                    let clamped = (m as i32).clamp(1, 180);
+                                    self.vm.config.focus_minutes = clamped;
+                                    self.vm.timer_is_break = false;
+                                    self.vm.timer_seconds = clamped * 60;
+                                    self.save_config();
+                                }
+                            }
+                            "start" => {
+                                if let Some(m) = minutes {
+                                    let clamped = (m as i32).clamp(1, 180);
+                                    self.vm.config.focus_minutes = clamped;
+                                    self.vm.timer_is_break = false;
+                                    self.vm.timer_seconds = clamped * 60;
+                                    self.save_config();
+                                } else if self.vm.timer_seconds <= 0 {
+                                    self.vm.timer_seconds = self.vm.config.focus_minutes.max(1) * 60;
+                                }
+                                self.vm.timer_running = true;
+                            }
+                            "pause" => {
+                                self.vm.timer_running = false;
+                            }
+                            "break" => {
+                                let mins = minutes.unwrap_or(5).clamp(1, 60) as i32;
+                                self.vm.timer_is_break = true;
+                                self.vm.timer_seconds = mins * 60;
+                                self.vm.timer_running = true;
+                            }
+                            "reset" => {
+                                self.vm.timer_running = false;
+                                self.vm.timer_is_break = false;
+                                self.vm.timer_seconds = self.vm.config.focus_minutes.max(1) * 60;
+                            }
+                            _ => {}
+                        }
+                        self.renderer.invalidate_compact();
+                        self.renderer.invalidate_expanded();
+                        self.ensure_anim_timer(true);
+                        if let Some(m) = message {
+                            self.show_toast("AI", "Timer", &m);
+                        } else {
+                            self.paint_frame();
+                        }
+                    }
+                    AgentCommand::Media { action, volume } => {
+                        match action.as_str() {
+                            "play_pause" => {
+                                send_vk(0xB3);
+                                self.spawn_media_poll();
+                            }
+                            "next" => {
+                                send_vk(0xB0);
+                                self.spawn_media_poll();
+                            }
+                            "previous" => {
+                                send_vk(0xB1);
+                                self.spawn_media_poll();
+                            }
+                            "mute_toggle" => {
+                                if let Some((v, m)) = win_audio::toggle_master_mute() {
+                                    let pct = (v * 100.0).round() as u8;
+                                    self.last_volume = Some((pct, m));
+                                    if self.vm.config.hud_osd && !self.vm.expanded {
+                                        self.show_hud(HudKind::Volume { pct, muted: m }, 1800);
+                                    }
+                                }
+                            }
+                            "set_volume" => {
+                                if let Some(pct_req) = volume {
+                                    let scalar = (pct_req.min(100) as f32) / 100.0;
+                                    if let Some((v, m)) = win_audio::set_master_volume(scalar) {
+                                        let pct = (v * 100.0).round() as u8;
+                                        self.last_volume = Some((pct, m));
+                                        if self.vm.config.hud_osd && !self.vm.expanded {
+                                            self.show_hud(HudKind::Volume { pct, muted: m }, 1800);
+                                        }
+                                    }
+                                }
+                            }
+                            "mic_mute" => {
+                                if let Ok(true) = win_audio::set_mic_mute(true) {
+                                    self.vm.mic_muted = Some(true);
+                                    self.paint();
+                                }
+                            }
+                            "mic_unmute" => {
+                                if let Ok(true) = win_audio::set_mic_mute(false) {
+                                    self.vm.mic_muted = Some(false);
+                                    self.paint();
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    AgentCommand::ReloadConfig => {
+                        let reloaded = UiConfig::load(&self.app.directory);
+                        {
+                            let mut shared_cfg = self.app.config.lock().unwrap();
+                            *shared_cfg = reloaded.clone();
+                        }
+                        HOOK_HUD_ENABLED.store(reloaded.hud_osd, Ordering::Release);
+                        self.vm.config = reloaded;
+                        self.refresh_clock_label();
+                        self.refresh_target_monitor(false);
+                        self.update_peek_state();
+                        self.renderer.invalidate_compact();
+                        self.renderer.invalidate_expanded();
+                        self.last_anim = Instant::now();
+                        self.ensure_anim_timer(true);
+                        self.paint();
+                    }
                 }
             }
+            self.write_agent_status();
         }
 
         fn save_config(&mut self) {
@@ -1353,6 +1632,7 @@ mod imp {
             let mut lyrics_toggled_on = false;
             let mut translate_toggled_on = false;
             let mut clock_or_dl_changed = false;
+            let mut theme_changed = false;
             {
                 let shared_cfg = self.app.config.lock().unwrap();
                 if shared_cfg.language != self.vm.config.language
@@ -1366,10 +1646,15 @@ mod imp {
                     || shared_cfg.auto_break != self.vm.config.auto_break
                     || shared_cfg.auto_lyrics != self.vm.config.auto_lyrics
                     || shared_cfg.lyrics_translate != self.vm.config.lyrics_translate
+                    || shared_cfg.lyric_karaoke != self.vm.config.lyric_karaoke
                     || shared_cfg.clock_show_date != self.vm.config.clock_show_date
                     || shared_cfg.show_downloads_pill != self.vm.config.show_downloads_pill
                     || shared_cfg.focus_minutes != self.vm.config.focus_minutes
                     || shared_cfg.monitor_mode != self.vm.config.monitor_mode
+                    || shared_cfg.glass_theme != self.vm.config.glass_theme
+                    || shared_cfg.ai_provider != self.vm.config.ai_provider
+                    || shared_cfg.ai_api_key != self.vm.config.ai_api_key
+                    || shared_cfg.ai_model != self.vm.config.ai_model
                 {
                     let focus_changed = shared_cfg.focus_minutes != self.vm.config.focus_minutes;
                     let lyrics_changed = shared_cfg.auto_lyrics != self.vm.config.auto_lyrics;
@@ -1379,6 +1664,7 @@ mod imp {
                         || shared_cfg.show_downloads_pill != self.vm.config.show_downloads_pill
                         || shared_cfg.language != self.vm.config.language;
                     let monitor_changed = shared_cfg.monitor_mode != self.vm.config.monitor_mode;
+                    theme_changed = shared_cfg.glass_theme != self.vm.config.glass_theme;
                     peek_changed = shared_cfg.auto_peek != self.vm.config.auto_peek
                         || shared_cfg.notch_mode != self.vm.config.notch_mode
                         || monitor_changed;
@@ -1412,6 +1698,10 @@ mod imp {
             if clock_or_dl_changed {
                 self.refresh_clock_label();
                 self.renderer.invalidate_compact();
+                self.ensure_anim_timer(true);
+            }
+            if theme_changed && self.vm.config.glass_theme != "obsidian" {
+                self.last_anim = Instant::now();
                 self.ensure_anim_timer(true);
             }
             if translate_toggled_on {
@@ -1623,19 +1913,29 @@ mod imp {
                             if snap.thumb_sig != self.last_thumb_sig {
                                 self.last_thumb_sig = snap.thumb_sig;
                                 thumb_changed = true;
+                                if self.vm.album_rgba.is_some() {
+                                    self.vm.prev_album_rgba = self.vm.album_rgba.take();
+                                }
                                 self.vm.album_rgba = snap
                                     .thumbnail_raw
                                     .as_deref()
                                     .and_then(decode_album_cover);
+                                if self.vm.album_rgba.is_some() {
+                                    self.vm.track_anim = 0.0;
+                                }
                             }
 
                             let track_key = format!("{}::{}", snap.title.trim(), snap.artist.trim());
                             track_changed = !snap.title.trim().is_empty() && track_key != self.last_lyric_track;
+                            if track_changed {
+                                self.vm.track_anim = 0.0;
+                            }
                             let prev_dur = self.vm.media.duration;
                             hard_seeked = self.media_clock.apply(&snap, track_changed, now_m);
 
                             if self.vm.config.auto_lyrics && track_changed {
                                 self.last_lyric_track = track_key.clone();
+                                self.lyric_refetch_count = 0;
                                 self.vm.lyrics.clear();
                                 self.vm.lyric_candidates.clear();
                                 self.vm.lyric_candidate_idx = 0;
@@ -1670,12 +1970,13 @@ mod imp {
                                 );
                             } else if self.vm.config.auto_lyrics
                                 && !track_changed
+                                && self.lyric_refetch_count < 2
                                 && snap.duration >= 15.0
                                 && (snap.duration - self.lyric_fetched_duration).abs() >= 3.0
                                 && !snap.title.trim().is_empty()
                             {
-                                // Re-fetch immediately once the real track duration arrives/changes from SMTC
-                                // so Spotify's track-change race never locks lyrics to the wrong duration/version.
+                                // Re-fetch once the real track duration settles from SMTC (capped at 2 to prevent livestream loops)
+                                self.lyric_refetch_count = self.lyric_refetch_count.saturating_add(1);
                                 self.spawn_lyric_fetch(
                                     track_key,
                                     snap.title.clone(),
@@ -1687,17 +1988,41 @@ mod imp {
                         } else {
                             self.media_clock.reset(now_m);
                             self.last_thumb_sig = 0;
+                            self.vm.prev_album_rgba = None;
                             self.vm.album_rgba = None;
+                            self.vm.track_anim = 1.0;
                             self.vm.lyrics_loading = false;
+                            self.vm.lyrics.clear();
+                            self.vm.lyric_candidates.clear();
+                            self.vm.lyric_candidate_idx = 0;
+                            self.vm.lyric_translations.clear();
+                            self.vm.lyric_translating = false;
+                            self.vm.lyric_active_idx = None;
+                            self.vm.lyric_prev_idx = None;
+                            self.vm.lyric_prev_text.clear();
+                            self.last_lyric_track.clear();
+                            self.lyric_refetch_count = 0;
                         }
                         let mut snap_synced = snap;
                         if snap_synced.available {
                             snap_synced.position = self.media_clock.position(now_m, snap_synced.duration);
                         }
+                        let prev_playing = self.vm.media.playing;
                         self.vm.media = snap_synced;
+                        if hard_seeked && !self.vm.media.playing {
+                            self.vm.lyric_active_idx = self.vm.current_lyric_info().map(|(i, _, _)| i);
+                            self.vm.lyric_scroll = 0.0;
+                            self.sync_lyric_pill_width();
+                        }
+                        if thumb_changed || !self.vm.media.available {
+                            self.vm.sync_album_accent_target(false);
+                        }
+                        if track_changed || self.vm.media.playing != prev_playing {
+                            self.write_agent_status();
+                        }
                         self.maybe_write_debug_lyric_state();
                         let active_changed = self.vm.has_compact_activity() != was_active;
-                        if active_changed || self.vm.media.playing {
+                        if active_changed || self.vm.media.playing || self.vm.is_accent_transitioning() {
                             self.ensure_anim_timer(true);
                         }
                         if !same_playing_track || thumb_changed || track_changed || hard_seeked || active_changed {
@@ -1724,6 +2049,12 @@ mod imp {
                                     .min(cands.len() - 1);
                                 self.vm.lyric_candidates = cands;
                                 self.apply_lyric_candidate(chosen_idx, false);
+                            } else {
+                                self.vm.lyrics.clear();
+                                self.vm.lyric_candidates.clear();
+                                self.vm.lyric_translations.clear();
+                                self.vm.lyric_active_idx = None;
+                                self.sync_lyric_pill_width();
                             }
                             self.paint();
                         }
@@ -1896,9 +2227,16 @@ mod imp {
                                 self.vm.voice_history.retain(|v| v != &text);
                                 self.vm.voice_history.insert(0, text.clone());
                                 self.vm.voice_history.truncate(10);
-                                self.vm.clips.retain(|c| c != &text);
-                                self.vm.clips.insert(0, text.clone());
-                                self.vm.clips.truncate(10);
+                                let capped: String = text.chars().take(4000).collect();
+                                self.vm.clips.retain(|c| c != &capped);
+                                self.vm.clips.insert(0, capped);
+                                self.vm.clips.truncate(200);
+                                if let Ok(s) = serde_json::to_string(&self.vm.clips) {
+                                    let tmp = self.app.directory.join(format!("clips.{}.next", uuid::Uuid::new_v4().simple()));
+                                    if std::fs::write(&tmp, s).is_ok() {
+                                        let _ = std::fs::rename(&tmp, self.app.directory.join("clips.json"));
+                                    }
+                                }
                                 if clipboard_set_text(&text) {
                                     std::thread::sleep(Duration::from_millis(35));
                                     send_ctrl_v();
@@ -1924,6 +2262,47 @@ mod imp {
                         }
                         self.renderer.invalidate_all();
                         self.ensure_anim_timer(true);
+                        self.paint();
+                    }
+                    BgEvent::ConvertDone(res) => {
+                        let en = self.vm.config.is_en();
+                        self.vm.convert_busy = false;
+                        match res {
+                            Ok(info) => {
+                                let msg = if en { info.summary_en } else { info.summary_id };
+                                self.vm.convert_status = msg.clone();
+                                self.vm.convert_out_dir = Some(info.output_dir);
+                                self.show_notice(&msg);
+                            }
+                            Err(e) => {
+                                self.vm.convert_status = e.clone();
+                                self.vm.convert_out_dir = None;
+                                self.show_notice(&e);
+                            }
+                        }
+                        self.renderer.invalidate_expanded();
+                        self.paint();
+                    }
+                    BgEvent::AiDone(seq, res) => {
+                        if seq != self.ai_req_seq {
+                            continue;
+                        }
+                        self.vm.ai_busy = false;
+                        self.vm.ai_scroll = 0.0;
+                        match res {
+                            Ok(ans) => {
+                                self.vm.ai_messages.push((false, ans));
+                                if self.vm.ai_messages.len() > 40 {
+                                    let drop_n = self.vm.ai_messages.len() - 40;
+                                    self.vm.ai_messages.drain(0..drop_n);
+                                }
+                                self.vm.ai_error.clear();
+                            }
+                            Err(e) => {
+                                self.vm.ai_error = e;
+                            }
+                        }
+                        self.renderer.invalidate_expanded();
                         self.paint();
                     }
                 }
@@ -2037,6 +2416,13 @@ mod imp {
                         return true;
                     }
                     self.ensure_topmost();
+                    if self.vm.media.playing
+                        || self.vm.config.glass_theme != "obsidian"
+                        || self.voice_recorder.is_some()
+                    {
+                        self.last_anim = Instant::now();
+                        self.ensure_anim_timer(true);
+                    }
                     self.paint();
                 } else if !fs {
                     self.ensure_topmost();
@@ -2275,18 +2661,22 @@ mod imp {
             let compact_stretch = !self.vm.expanded
                 && !self.vm.has_overlay()
                 && (th - self.vm.cur_h).abs() < 12.0;
+            // Unified Apple SwiftUI spring physics (synchronized across W, H, R, Y so morph never wobbles)
             let ((kw, dw), (kh, dh), (kr, dr), (ky, dy)) = if micro_move {
-                ((400.0f32, 33.6f32), (400.0, 33.6), (400.0, 33.6), (400.0, 33.6))
+                ((520.0f32, 39.0f32), (520.0, 39.0), (520.0, 39.0), (520.0, 39.0))
             } else if compact_stretch {
-                ((265.0, 26.8), (320.0, 32.0), (320.0, 32.0), (340.0, 34.0))
+                ((420.0, 33.5), (420.0, 33.5), (420.0, 33.5), (420.0, 33.5))
             } else if self.vm.expanded && (tw > self.vm.cur_w + 8.0 || th > self.vm.cur_h + 8.0) {
-                ((275.0, 24.8), (225.0, 24.0), (250.0, 27.8), (320.0, 33.0))
+                // Apple Dynamic Island expand: response ~0.30s, dampingFraction ~0.80
+                ((438.0, 33.5), (438.0, 33.5), (438.0, 33.5), (438.0, 33.5))
             } else if self.vm.expanded {
-                ((300.0, 28.5), (280.0, 27.5), (290.0, 29.0), (320.0, 33.0))
+                // Tab switch resize: smooth critically-balanced settle
+                ((460.0, 36.5), (460.0, 36.5), (460.0, 36.5), (460.0, 36.5))
             } else if self.vm.has_overlay() {
-                ((300.0, 27.0), (265.0, 25.5), (280.0, 28.0), (320.0, 33.0))
+                ((450.0, 34.5), (450.0, 34.5), (450.0, 34.5), (450.0, 34.5))
             } else {
-                ((310.0, 33.2), (370.0, 36.2), (340.0, 34.8), (340.0, 34.8))
+                // Crisp Apple collapse: response ~0.26s, dampingFraction ~0.88 (zero drag, zero bounce)
+                ((584.0, 42.5), (584.0, 42.5), (584.0, 42.5), (584.0, 42.5))
             };
 
             let steps = ((total_dt / 0.002).ceil() as usize).clamp(1, 14);
@@ -2308,7 +2698,7 @@ mod imp {
             }
 
             if self.vm.tab_anim < 1.0 {
-                self.vm.tab_anim = (self.vm.tab_anim + total_dt * 5.8).min(1.0);
+                self.vm.tab_anim = (self.vm.tab_anim + total_dt * 4.4).min(1.0);
             }
 
             let settled = self.is_spring_settled();
@@ -2344,7 +2734,7 @@ mod imp {
                     elapsed_sec: elapsed,
                     level: lvl,
                 };
-                if now.duration_since(self.last_eq_paint) >= Duration::from_millis(28) {
+                if now.duration_since(self.last_eq_paint) >= Duration::from_millis(16) {
                     self.last_eq_paint = now;
                     eq_due = true;
                     self.renderer.invalidate_compact();
@@ -2362,25 +2752,35 @@ mod imp {
                 }
                 let is_expand_collapse_morph = (self.vm.expanded && (self.vm.cur_h - self.vm.expanded_size().1).abs() > 4.0)
                     || (!self.vm.expanded && self.vm.cur_h > LYRIC_PILL_TR_H + 6.0);
-                let showing_live_lyrics = !self.vm.lyrics.is_empty()
-                    && (!self.vm.expanded || self.vm.active_tab == Tab::Music);
-                let paint_interval = if lyric_sliding {
-                    Duration::from_millis(11)
-                } else if showing_live_lyrics {
-                    Duration::from_millis(22)
-                } else {
-                    Duration::from_millis(40)
-                };
-                let draw_now = now.duration_since(self.last_eq_paint) >= paint_interval;
-                if !is_expand_collapse_morph && draw_now {
-                    self.last_eq_paint = now;
+                // Lock media equalizer, lyric slide, and theme aura 1:1 to native DWM VSync (zero beat-frequency judder)
+                if !is_expand_collapse_morph {
                     eq_due = true;
                     if self.vm.expanded && self.vm.active_tab == Tab::Music {
                         self.renderer.invalidate_expanded();
-                    } else if !self.vm.expanded {
+                    } else if !self.vm.expanded && (lyric_sliding || !self.vm.lyrics.is_empty() || now.duration_since(self.last_eq_paint) >= Duration::from_millis(16)) {
+                        self.last_eq_paint = now;
                         self.renderer.invalidate_compact();
                     }
                 }
+            }
+            let accent_animating = self.vm.advance_accent_anim(total_dt);
+            if accent_animating {
+                eq_due = true;
+                if self.vm.expanded && self.vm.active_tab == Tab::Music {
+                    self.renderer.invalidate_expanded();
+                } else if !self.vm.expanded {
+                    self.renderer.invalidate_compact();
+                }
+            }
+            let animating_theme = !self.hidden_for_fullscreen
+                && !self.vm.is_mini_compact()
+                && self.vm.config.glass_theme != "obsidian"
+                && !animating_media
+                && !recording_voice;
+            if animating_theme {
+                self.vm.eq_phase += total_dt * 2.6;
+                // True 1:1 DWM VSync on both compact pill and expanded island (zero artificial FPS cap)
+                eq_due = true;
             }
 
             let mut shrunk_mini = false;
@@ -2405,7 +2805,7 @@ mod imp {
                 self.paint_frame();
             }
 
-            if settled && !animating_media && !recording_voice {
+            if settled && !animating_media && !recording_voice && !animating_theme && !accent_animating {
                 self.ensure_anim_timer(false);
             }
         }
@@ -2470,13 +2870,13 @@ mod imp {
             unsafe {
                 let screen_dc = GetDC(std::ptr::null_mut());
                 if self.dib_dc.is_null() || self.dib_bmp.is_null() || self.dib_w != px_w || self.dib_h != px_h {
-                    if !self.dib_bmp.is_null() {
-                        DeleteObject(self.dib_bmp);
-                        self.dib_bmp = std::ptr::null_mut();
-                    }
                     if !self.dib_dc.is_null() {
                         DeleteDC(self.dib_dc);
                         self.dib_dc = std::ptr::null_mut();
+                    }
+                    if !self.dib_bmp.is_null() {
+                        DeleteObject(self.dib_bmp);
+                        self.dib_bmp = std::ptr::null_mut();
                     }
                     self.dib_bits = std::ptr::null_mut();
                     self.dib_w = 0;
@@ -2484,6 +2884,10 @@ mod imp {
                     self.renderer.reset_dirty_rect();
 
                     let mem_dc = CreateCompatibleDC(screen_dc);
+                    if mem_dc.is_null() {
+                        ReleaseDC(std::ptr::null_mut(), screen_dc);
+                        return;
+                    }
                     let bmi = BITMAPINFO {
                         bmiHeader: BITMAPINFOHEADER {
                             biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
@@ -2592,7 +2996,6 @@ mod imp {
             match action {
                 Action::SelectTab(tab) => {
                     if self.vm.active_tab != tab {
-                        let (prev_w, prev_h, _) = self.vm.expanded_size();
                         self.vm.active_tab = tab;
                         self.vm.scroll_y = 0.0;
                         self.vm.focused_field = None;
@@ -2601,13 +3004,7 @@ mod imp {
                         if tab == Tab::Notifications {
                             self.vm.unread_notifications = 0;
                         }
-                        let (next_w, next_h, _) = self.vm.expanded_size();
-                        if (next_w - prev_w).abs() < 1.0 && (next_h - prev_h).abs() < 1.0 {
-                            self.vel_w += 22.0;
-                        }
-                        if tab == Tab::Controls {
-                            self.vm.sys = sample_system_stats(&mut self.cpu_sampler);
-                        } else if tab == Tab::Music {
+                        if tab == Tab::Music {
                             self.spawn_media_poll();
                         }
                         self.renderer.invalidate_expanded();
@@ -2904,6 +3301,7 @@ mod imp {
                     send_vk(0xB0);
                     self.spawn_media_poll();
                 }
+                Action::SeekBar => {}
                 Action::ImportLrc => {
                     self.dialog_open = true;
                     let picked = pick_open_files(
@@ -2916,13 +3314,24 @@ mod imp {
                     if let Some(path) = picked.first() {
                         if let Ok(raw) = std::fs::read_to_string(path) {
                             self.vm.lyrics = parse_lrc(&raw);
+                            self.vm.lyric_candidates.clear();
+                            self.vm.lyric_candidate_idx = 0;
+                            self.vm.lyric_translations.clear();
+                            self.vm.lyric_translating = false;
+                            self.vm.lyric_active_idx = self.vm.current_lyric_info().map(|(i, _, _)| i);
+                            self.vm.lyric_prev_idx = None;
+                            self.vm.lyric_prev_text.clear();
+                            self.vm.lyric_scroll = 0.0;
                             self.vm.lyric_offset = 0.0;
+                            self.sync_lyric_pill_width();
                             if self.vm.lyrics.is_empty() {
                                 self.show_notice(if en {
                                     "No timed lyrics found in file."
                                 } else {
                                     "File tidak memuat lirik dengan penanda waktu."
                                 });
+                            } else if self.vm.config.lyrics_translate {
+                                self.spawn_lyric_translation();
                             }
                         }
                     }
@@ -2942,6 +3351,8 @@ mod imp {
                         );
                         let _ = self.lyric_sync_store.save(&self.app.directory);
                     }
+                    self.vm.lyric_active_idx = self.vm.current_lyric_info().map(|(i, _, _)| i);
+                    self.vm.lyric_scroll = 0.0;
                     self.sync_lyric_pill_width();
                 }
                 Action::CycleLyricCandidate => {
@@ -3052,6 +3463,7 @@ mod imp {
                 }
                 Action::SetControlSub(s) => {
                     self.vm.control_sub = s;
+                    self.vm.scroll_y = 0.0;
                     if s == 0 {
                         self.vm.sys = sample_system_stats(&mut self.cpu_sampler);
                     } else if s == 1 {
@@ -3211,9 +3623,16 @@ mod imp {
                 Action::ClipCapture => {
                     if let Some(txt) = clipboard_get_text() {
                         if !txt.trim().is_empty() {
-                            self.vm.clips.retain(|c| c != &txt);
-                            self.vm.clips.insert(0, txt);
-                            self.vm.clips.truncate(10);
+                            let capped: String = txt.chars().take(4000).collect();
+                            self.vm.clips.retain(|c| c != &capped);
+                            self.vm.clips.insert(0, capped);
+                            self.vm.clips.truncate(200);
+                            if let Ok(s) = serde_json::to_string(&self.vm.clips) {
+                                let tmp = self.app.directory.join(format!("clips.{}.next", uuid::Uuid::new_v4().simple()));
+                                if std::fs::write(&tmp, s).is_ok() {
+                                    let _ = std::fs::rename(&tmp, self.app.directory.join("clips.json"));
+                                }
+                            }
                         } else {
                             self.show_notice(if en { "Clipboard is empty." } else { "Clipboard kosong." });
                         }
@@ -3239,11 +3658,237 @@ mod imp {
                         "Tidak ada kode 4–8 digit."
                     });
                 }
-                Action::ClipClear => self.vm.clips.clear(),
+                Action::ClipClear => {
+                    self.vm.clips.clear();
+                    self.vm.scroll_y = 0.0;
+                    let _ = std::fs::remove_file(self.app.directory.join("clips.json"));
+                }
+                Action::SetConvertQuality(q) => {
+                    self.vm.convert_quality = q.clamp(15, 95);
+                    self.renderer.invalidate_expanded();
+                }
+                Action::OpenConvertFolder => {
+                    if let Some(ref dir) = self.vm.convert_out_dir {
+                        let _ = shell_open(&dir.to_string_lossy());
+                    }
+                }
+                Action::RunFileConvert(mode) => {
+                    if self.vm.convert_busy || self.dialog_open {
+                        return;
+                    }
+                    let (title, filters, multi): (&str, &[(&str, &str)], bool) = match mode {
+                        "pdf2jpg" => (
+                            if en { "Select PDF to Convert to JPG" } else { "Pilih PDF untuk Diubah ke JPG" },
+                            &[("PDF (*.pdf)", "*.pdf")],
+                            false,
+                        ),
+                        "merge_pdf" => (
+                            if en { "Select 2 or More PDFs to Merge" } else { "Pilih 2 atau Lebih PDF untuk Digabung" },
+                            &[("PDF (*.pdf)", "*.pdf")],
+                            true,
+                        ),
+                        "pdf2word" => (
+                            if en { "Select PDF to Convert to Word (.docx)" } else { "Pilih PDF untuk Diubah ke Word (.docx)" },
+                            &[("PDF (*.pdf)", "*.pdf")],
+                            false,
+                        ),
+                        "office2pdf" => (
+                            if en { "Select Word or PowerPoint to Convert to PDF" } else { "Pilih Word atau PowerPoint ke PDF" },
+                            &[("Word / PowerPoint (*.docx;*.doc;*.rtf;*.pptx;*.ppt)", "*.docx;*.doc;*.rtf;*.pptx;*.ppt")],
+                            false,
+                        ),
+                        "img2pdf" => (
+                            if en { "Select Image(s) to Convert to PDF" } else { "Pilih Satu atau Banyak Gambar ke PDF" },
+                            &[("Images (*.jpg;*.jpeg;*.png;*.webp)", "*.jpg;*.jpeg;*.png;*.webp")],
+                            true,
+                        ),
+                        _ => (
+                            if en { "Select Image (JPG / PNG / WebP)" } else { "Pilih Gambar (JPG / PNG / WebP)" },
+                            &[("Images (*.jpg;*.jpeg;*.png;*.webp)", "*.jpg;*.jpeg;*.png;*.webp")],
+                            false,
+                        ),
+                    };
+                    self.dialog_open = true;
+                    let picked = pick_open_files(self.hwnd, title, filters, multi);
+                    self.dialog_open = false;
+                    if picked.is_empty() {
+                        return;
+                    }
+                    let q = self.vm.convert_quality;
+                    let mode_s = mode.to_string();
+                    let data_dir = self.app.directory.clone();
+                    self.vm.convert_busy = true;
+                    self.vm.convert_status = if mode == "pdf2word"
+                        && !data_dir.join("tools").join("pdf2docx").join(".ready").is_file()
+                    {
+                        if en {
+                            "Setting up PDF → Word engine (one-time)..."
+                        } else {
+                            "Menyiapkan engine PDF → Word (sekali saja)..."
+                        }
+                        .to_string()
+                    } else {
+                        String::new()
+                    };
+                    self.vm.convert_out_dir = None;
+                    self.renderer.invalidate_expanded();
+                    let tx = self.bg_tx.clone();
+                    let hwnd_raw = self.hwnd as isize;
+                    std::thread::spawn(move || {
+                        let res = match mode_s.as_str() {
+                            "jpg" => crate::file_tools::compress_to_jpeg(&picked[0], q),
+                            "png" => crate::file_tools::convert_to_png(&picked[0]),
+                            "webp" => crate::file_tools::convert_to_webp(&picked[0]),
+                            "img2pdf" => crate::file_tools::images_to_pdf(&picked, q),
+                            "pdf2jpg" => crate::file_tools::pdf_to_jpg(&picked[0], q),
+                            "merge_pdf" => crate::file_tools::merge_pdfs(&picked),
+                            "pdf2word" => crate::file_tools::pdf_to_word(&picked[0], &data_dir, en),
+                            "office2pdf" => crate::file_tools::office_to_pdf(&picked[0], en),
+                            _ => Err("Unknown convert mode".into()),
+                        };
+                        let _ = tx.send(BgEvent::ConvertDone(res));
+                        unsafe { PostMessageW(hwnd_raw as HWND, WM_BG_EVENT, 0, 0) };
+                    });
+                }
+                Action::SetAiProvider(prov) => {
+                    self.vm.config.ai_provider = crate::ai_client::normalize_provider(prov).into();
+                    self.vm.ai_error.clear();
+                    self.save_config();
+                    self.renderer.invalidate_expanded();
+                    self.paint();
+                }
+                Action::CycleAiProvider => {
+                    let next = crate::ai_client::next_provider(&self.vm.config.ai_provider);
+                    self.vm.config.ai_provider = next.into();
+                    self.vm.ai_error.clear();
+                    self.save_config();
+                    self.renderer.invalidate_expanded();
+                    self.paint();
+                }
+                Action::PasteAiKey => {
+                    if let Some(raw) = clipboard_get_text() {
+                        let key = raw.trim().to_string();
+                        if key.len() < 12 || key.len() > 512 || !key.bytes().all(|b| (0x21..=0x7E).contains(&b)) {
+                            self.show_notice(if en {
+                                "Clipboard does not look like a valid API key."
+                            } else {
+                                "Isi clipboard bukan API key yang valid."
+                            });
+                        } else {
+                            self.vm.config.ai_api_key = key;
+                            self.vm.ai_error.clear();
+                            self.save_config();
+                            self.show_notice(if en {
+                                "API key saved locally."
+                            } else {
+                                "API key tersimpan lokal."
+                            });
+                            self.renderer.invalidate_expanded();
+                            self.paint();
+                        }
+                    } else {
+                        self.show_notice(if en {
+                            "Copy your API key to clipboard first."
+                        } else {
+                            "Copy API key kamu ke clipboard dulu."
+                        });
+                    }
+                }
+                Action::ClearAiKey => {
+                    self.ai_req_seq = self.ai_req_seq.wrapping_add(1);
+                    self.vm.ai_busy = false;
+                    self.vm.config.ai_api_key.clear();
+                    self.vm.ai_messages.clear();
+                    self.vm.ai_error.clear();
+                    self.vm.ai_prompt.clear();
+                    self.vm.ai_scroll = 0.0;
+                    self.save_config();
+                    self.renderer.invalidate_expanded();
+                    self.paint();
+                }
+                Action::OpenAiKeyUrl => {
+                    let url = crate::ai_client::provider_key_url(&self.vm.config.ai_provider);
+                    let _ = shell_open(url);
+                }
+                Action::FocusAiPrompt => {
+                    self.vm.focused_field = Some(TextFieldId::AiPrompt);
+                    self.set_keyboard_active(true);
+                }
+                Action::SendAiPrompt => {
+                    let prompt = self.vm.ai_prompt.trim().to_string();
+                    if prompt.is_empty() || self.vm.ai_busy {
+                        return;
+                    }
+                    self.vm.ai_prompt.clear();
+                    self.spawn_ai_request(prompt.clone(), prompt);
+                }
+                Action::AiClipboardAction(kind) => {
+                    if self.vm.ai_busy {
+                        return;
+                    }
+                    let Some(clip) = clipboard_get_text().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) else {
+                        self.show_notice(if en {
+                            "Clipboard is empty. Copy text first."
+                        } else {
+                            "Clipboard kosong. Copy teks dulu."
+                        });
+                        return;
+                    };
+                    let clip_trim: String = clip.chars().take(6000).collect();
+                    let label = match (kind, en) {
+                        ("summarize", true) => "Summarize clipboard",
+                        ("summarize", false) => "Ringkas clipboard",
+                        ("translate", true) => "Translate clipboard",
+                        ("translate", false) => "Terjemahin clipboard",
+                        ("explain", true) => "Explain clipboard",
+                        _ => "Jelasin clipboard",
+                    };
+                    let prompt = match (kind, en) {
+                        ("summarize", true) => format!("Summarize this clearly in 3-5 short bullet points:\n\n{clip_trim}"),
+                        ("summarize", false) => format!("Ringkas teks berikut secara padat dalam 3-5 poin singkat:\n\n{clip_trim}"),
+                        ("translate", true) => format!("Translate this cleanly (to English if foreign, or to Indonesian if English). Output only the translation:\n\n{clip_trim}"),
+                        ("translate", false) => format!("Terjemahkan teks ini secara natural (ke bahasa Indonesia jika asing, atau ke bahasa Inggris jika Indonesia). Tulis terjemahannya saja:\n\n{clip_trim}"),
+                        ("explain", true) => format!("Explain this simply and clearly:\n\n{clip_trim}"),
+                        _ => format!("Jelaskan ini dengan bahasa sederhana dan jelas:\n\n{clip_trim}"),
+                    };
+                    self.spawn_ai_request(label.to_string(), prompt);
+                }
+                Action::CopyAiAnswer => {
+                    if let Some((_, ans)) = self.vm.ai_messages.iter().rev().find(|(is_u, _)| !*is_u) {
+                        clipboard_set_text(ans);
+                        self.show_notice(if en { "Answer copied." } else { "Jawaban disalin." });
+                    }
+                }
+                Action::ClearAiChat => {
+                    self.ai_req_seq = self.ai_req_seq.wrapping_add(1);
+                    self.vm.ai_busy = false;
+                    self.vm.ai_messages.clear();
+                    self.vm.ai_error.clear();
+                    self.vm.ai_prompt.clear();
+                    self.vm.ai_scroll = 0.0;
+                    self.renderer.invalidate_expanded();
+                    self.paint();
+                }
                 Action::ToggleShape => {
                     self.vm.config.notch_mode = !self.vm.config.notch_mode;
                     self.save_config();
+                    self.renderer.invalidate_compact();
+                    self.renderer.invalidate_expanded();
+                    self.last_anim = Instant::now();
                     self.ensure_anim_timer(true);
+                    self.paint();
+                }
+                Action::CycleGlassTheme => {
+                    let next = crate::state::next_glass_theme(&self.vm.config.glass_theme);
+                    self.vm.config.glass_theme = next.into();
+                    self.save_config();
+                    self.renderer.invalidate_compact();
+                    self.renderer.invalidate_expanded();
+                    if self.vm.config.glass_theme != "obsidian" {
+                        self.last_anim = Instant::now();
+                        self.ensure_anim_timer(true);
+                    }
+                    self.paint();
                 }
                 Action::CycleMonitorMode => {
                     let count = enumerate_monitors().len().max(1);
@@ -3307,6 +3952,12 @@ mod imp {
                         self.spawn_media_poll();
                     }
                     self.save_config();
+                }
+                Action::ToggleLyricKaraoke => {
+                    self.vm.config.lyric_karaoke = !self.vm.config.lyric_karaoke;
+                    self.save_config();
+                    self.renderer.invalidate_compact();
+                    self.renderer.invalidate_expanded();
                 }
                 Action::ToggleClockDate => {
                     self.vm.config.clock_show_date = !self.vm.config.clock_show_date;
@@ -3423,6 +4074,7 @@ mod imp {
                         } else {
                             self.vm.tour_step = None;
                             self.vm.config.onboarded = true;
+                            self.vm.config.last_seen_version = APP_VERSION.into();
                             self.save_config();
                             self.maybe_reveal_pending_update();
                             self.last_anim = Instant::now();
@@ -3443,6 +4095,7 @@ mod imp {
                 Action::TourSkip | Action::TourFinish => {
                     self.vm.tour_step = None;
                     self.vm.config.onboarded = true;
+                    self.vm.config.last_seen_version = APP_VERSION.into();
                     self.save_config();
                     self.maybe_reveal_pending_update();
                     self.last_anim = Instant::now();
@@ -3477,9 +4130,27 @@ mod imp {
                         if let Ok(raw) = std::fs::read_to_string(path) {
                             if let Ok(mut cfg) = serde_json::from_str::<UiConfig>(&raw) {
                                 cfg.normalize();
+                                if cfg.ai_api_key.trim().is_empty() {
+                                    cfg.ai_api_key = self.vm.config.ai_api_key.clone();
+                                }
+                                if cfg.saved_pairing_key.trim().is_empty() {
+                                    cfg.saved_pairing_key = self.vm.config.saved_pairing_key.clone();
+                                }
+                                if cfg.saved_direct_ssid.trim().is_empty() {
+                                    cfg.saved_direct_ssid = self.vm.config.saved_direct_ssid.clone();
+                                }
+                                if cfg.saved_direct_pass.trim().is_empty() {
+                                    cfg.saved_direct_pass = self.vm.config.saved_direct_pass.clone();
+                                }
                                 self.vm.config = cfg;
+                                HOOK_HUD_ENABLED.store(self.vm.config.hud_osd, Ordering::Relaxed);
+                                sync_autostart_entry(self.vm.config.auto_start);
                                 self.vm.timer_seconds = self.vm.config.focus_minutes * 60;
                                 self.save_config();
+                                self.refresh_clock_label();
+                                self.refresh_target_monitor(true);
+                                self.update_peek_state();
+                                self.renderer.invalidate_all();
                                 self.show_notice(if en { "Backup restored." } else { "Cadangan diterapkan." });
                                 return;
                             }
@@ -3497,7 +4168,8 @@ mod imp {
                     );
                     self.dialog_open = false;
                     if let Some(path) = dest {
-                        if let Ok(bytes) = serde_json::to_vec_pretty(&self.vm.config) {
+                        let safe_cfg = self.vm.config.export_sanitized();
+                        if let Ok(bytes) = serde_json::to_vec_pretty(&safe_cfg) {
                             if std::fs::write(path, bytes).is_ok() {
                                 self.show_notice(if en { "Backup exported." } else { "Cadangan tersimpan." });
                             }
@@ -3597,7 +4269,39 @@ mod imp {
             match self.vm.focused_field? {
                 TextFieldId::FocusCustom => Some(&mut self.vm.custom_focus_text),
                 TextFieldId::TransferNote => Some(&mut self.vm.note_draft),
+                TextFieldId::AiPrompt => Some(&mut self.vm.ai_prompt),
             }
+        }
+
+        fn spawn_ai_request(&mut self, display_bubble: String, api_prompt: String) {
+            let en = self.vm.config.is_en();
+            let provider = self.vm.config.ai_provider.clone();
+            let api_key = self.vm.config.ai_api_key.clone();
+            let custom_model = self.vm.config.ai_model.clone();
+            self.ai_req_seq = self.ai_req_seq.wrapping_add(1);
+            let seq = self.ai_req_seq;
+            self.vm.ai_messages.push((true, display_bubble));
+            if self.vm.ai_messages.len() > 40 {
+                let drop_n = self.vm.ai_messages.len() - 40;
+                self.vm.ai_messages.drain(0..drop_n);
+            }
+            // Build API history using full prompt for the latest turn
+            let mut history = self.vm.ai_messages.clone();
+            if let Some(last) = history.last_mut() {
+                last.1 = api_prompt;
+            }
+            self.vm.ai_busy = true;
+            self.vm.ai_error.clear();
+            self.vm.ai_scroll = 0.0;
+            self.renderer.invalidate_expanded();
+            self.paint();
+            let tx = self.bg_tx.clone();
+            let hwnd_raw = self.hwnd as isize;
+            std::thread::spawn(move || {
+                let res = crate::ai_client::ask_ai_chat(&provider, &api_key, &custom_model, &history, en);
+                let _ = tx.send(BgEvent::AiDone(seq, res));
+                unsafe { PostMessageW(hwnd_raw as HWND, WM_BG_EVENT, 0, 0) };
+            });
         }
     }
 
@@ -3630,7 +4334,7 @@ mod imp {
                             && my <= h.y + h.h
                             && matches!(
                                 h.action,
-                                Action::FocusCustomField | Action::FocusNoteField
+                                Action::FocusCustomField | Action::FocusNoteField | Action::FocusAiPrompt
                             )
                     })
                 });
@@ -3671,6 +4375,18 @@ mod imp {
                 let py = ((lparam >> 16) & 0xFFFF) as i16 as f32;
                 let lx = px / host.dpi_scale;
                 let ly = py / host.dpi_scale;
+                if let Some((bar_x, bar_w)) = host.scrub_drag {
+                    if (wparam & 0x0001) == 0 {
+                        host.scrub_drag = None;
+                        host.vm.scrub_preview_ratio = None;
+                        unsafe { ReleaseCapture() };
+                    } else if bar_w > 1.0 {
+                        host.vm.scrub_preview_ratio = Some(((lx - bar_x) / bar_w).clamp(0.0, 1.0));
+                    }
+                    host.renderer.invalidate_expanded();
+                    host.paint();
+                    return 0;
+                }
                 if let Some((ref id, ref name, sx, sy)) = host.pending_file_drag {
                     if (wparam & 0x0001) == 0 {
                         host.pending_file_drag = None;
@@ -3777,6 +4493,28 @@ mod imp {
                     KillTimer(hwnd, TIMER_HOVER_EXPAND);
                     KillTimer(hwnd, TIMER_SINGLE_CLICK);
                 }
+                // Handle SeekBar before double-click detection so rapid seeks never collapse to mini-mode
+                if host.vm.expanded && host.vm.media.duration.is_finite() && host.vm.media.duration > 0.0 {
+                    if let Some(hit) = host
+                        .hits
+                        .iter()
+                        .rev()
+                        .find(|h| lx >= h.x && lx <= h.x + h.w && ly >= h.y && ly <= h.y + h.h)
+                        .cloned()
+                    {
+                        if matches!(hit.action, Action::SeekBar) && hit.w > 9.0 {
+                            let bar_x = hit.x + 4.0;
+                            let bar_w = hit.w - 8.0;
+                            host.scrub_drag = Some((bar_x, bar_w));
+                            host.last_click = None;
+                            unsafe { SetCapture(hwnd) };
+                            host.vm.scrub_preview_ratio = Some(((lx - bar_x) / bar_w).clamp(0.0, 1.0));
+                            host.renderer.invalidate_expanded();
+                            host.paint();
+                            return 0;
+                        }
+                    }
+                }
                 let mut cur = POINT { x: 0, y: 0 };
                 unsafe { GetCursorPos(&mut cur) };
                 let now = Instant::now();
@@ -3797,9 +4535,10 @@ mod imp {
                         .iter()
                         .rev()
                         .find(|h| lx >= h.x && lx <= h.x + h.w && ly >= h.y && ly <= h.y + h.h)
+                        .cloned()
                     {
-                        if let Action::OpenFile(ref id, ref name) = hit.action {
-                            host.pending_file_drag = Some((id.clone(), name.clone(), lx, ly));
+                        if let Action::OpenFile(id, name) = hit.action {
+                            host.pending_file_drag = Some((id, name, lx, ly));
                         }
                     }
                 } else if !host.vm.has_overlay() && host.is_inside_capsule(lx, ly) {
@@ -3814,21 +4553,61 @@ mod imp {
                 let py = ((lparam >> 16) & 0xFFFF) as i16 as f32;
                 let lx = px / host.dpi_scale;
                 let ly = py / host.dpi_scale;
+                if host.vm.expanded && host.vm.media.duration.is_finite() && host.vm.media.duration > 0.0 {
+                    if let Some(hit) = host
+                        .hits
+                        .iter()
+                        .rev()
+                        .find(|h| lx >= h.x && lx <= h.x + h.w && ly >= h.y && ly <= h.y + h.h)
+                        .cloned()
+                    {
+                        if matches!(hit.action, Action::SeekBar) && hit.w > 9.0 {
+                            let bar_x = hit.x + 4.0;
+                            let bar_w = hit.w - 8.0;
+                            host.scrub_drag = Some((bar_x, bar_w));
+                            unsafe { SetCapture(hwnd) };
+                            host.vm.scrub_preview_ratio = Some(((lx - bar_x) / bar_w).clamp(0.0, 1.0));
+                            host.renderer.invalidate_expanded();
+                            host.paint();
+                            return 0;
+                        }
+                    }
+                }
                 host.handle_double_click(lx, ly);
                 return 0;
             }
             WM_LBUTTONUP => {
                 host.pending_file_drag = None;
+                let px = (lparam & 0xFFFF) as i16 as f32;
+                let py = ((lparam >> 16) & 0xFFFF) as i16 as f32;
+                let lx = px / host.dpi_scale;
+                let ly = py / host.dpi_scale;
+                if let Some((bar_x, bar_w)) = host.scrub_drag.take() {
+                    unsafe { ReleaseCapture() };
+                    host.vm.scrub_preview_ratio = None;
+                    if bar_w > 1.0 && host.vm.media.duration.is_finite() && host.vm.media.duration > 0.0 {
+                        let r = ((lx - bar_x) / bar_w).clamp(0.0, 1.0);
+                        let target_sec = (r as f64) * host.vm.media.duration;
+                        if target_sec.is_finite() {
+                            host.media_clock.jump_to(target_sec, Instant::now());
+                            host.vm.media.position = target_sec;
+                            host.vm.lyric_active_idx = host.vm.current_lyric_info().map(|(i, _, _)| i);
+                            host.vm.lyric_scroll = 0.0;
+                            host.sync_lyric_pill_width();
+                            crate::win_media::seek_media(target_sec);
+                        }
+                    }
+                    host.renderer.invalidate_expanded();
+                    host.renderer.invalidate_compact();
+                    host.paint();
+                    return 0;
+                }
                 let was_pressed = host.vm.pressed_capsule;
                 host.vm.pressed_capsule = false;
                 if host.ignore_next_lbuttonup {
                     host.ignore_next_lbuttonup = false;
                     return 0;
                 }
-                let px = (lparam & 0xFFFF) as i16 as f32;
-                let py = ((lparam >> 16) & 0xFFFF) as i16 as f32;
-                let lx = px / host.dpi_scale;
-                let ly = py / host.dpi_scale;
 
                 if let Some(hit) = host
                     .hits
@@ -3876,8 +4655,17 @@ mod imp {
                     if shift || over_nav {
                         let next = host.vm.active_tab.next(if delta > 0 { -1 } else { 1 });
                         host.handle_action(Action::SelectTab(next));
+                    } else if host.vm.active_tab == Tab::Ai {
+                        host.vm.ai_scroll = (host.vm.ai_scroll + (delta as f32 / 120.0) * 38.0).clamp(0.0, 2400.0);
+                        host.renderer.invalidate_expanded();
+                        host.paint_frame();
                     } else {
-                        host.vm.scroll_y = (host.vm.scroll_y - (delta as f32 / 120.0) * 32.0).clamp(0.0, 600.0);
+                        let max_scroll = if host.vm.active_tab == Tab::Controls && host.vm.control_sub == 3 {
+                            (host.vm.clips.len().saturating_sub(3) as f32 * 30.0).max(0.0)
+                        } else {
+                            600.0
+                        };
+                        host.vm.scroll_y = (host.vm.scroll_y - (delta as f32 / 120.0) * 32.0).clamp(0.0, max_scroll);
                         host.renderer.invalidate_expanded();
                         host.paint_frame();
                     }
@@ -3947,24 +4735,45 @@ mod imp {
                     match host.vm.focused_field {
                         Some(TextFieldId::FocusCustom) => host.handle_action(Action::ApplyCustomFocus),
                         Some(TextFieldId::TransferNote) => host.handle_action(Action::SendNote),
+                        Some(TextFieldId::AiPrompt) => host.handle_action(Action::SendAiPrompt),
                         None => {}
                     }
                     return 0;
                 }
                 if vk == 0x56 {
                     let ctrl = unsafe { (GetKeyState(0x11) as u16 & 0x8000) != 0 };
-                    if ctrl && host.vm.focused_field.is_some() {
-                        if let Some(clip) = clipboard_get_text() {
-                            if let Some(buf) = host.active_text_mut() {
-                                for ch in clip.chars().take(200) {
-                                    if !ch.is_control() {
-                                        buf.push(ch);
+                    if ctrl {
+                        if let Some(field) = host.vm.focused_field {
+                            if let Some(clip) = clipboard_get_text() {
+                                let limit = match field {
+                                    TextFieldId::FocusCustom => 3,
+                                    TextFieldId::TransferNote => 4000,
+                                    TextFieldId::AiPrompt => 2000,
+                                };
+                                if let Some(buf) = host.active_text_mut() {
+                                    for ch in clip.chars() {
+                                        if buf.len() >= limit {
+                                            break;
+                                        }
+                                        let mapped = match ch {
+                                            '\r' => continue,
+                                            '\n' | '\t' => ' ',
+                                            c if c.is_control() => continue,
+                                            c => c,
+                                        };
+                                        if matches!(field, TextFieldId::FocusCustom) && !mapped.is_ascii_digit() {
+                                            continue;
+                                        }
+                                        if buf.len() + mapped.len_utf8() <= limit {
+                                            buf.push(mapped);
+                                        }
                                     }
+                                    host.renderer.invalidate_expanded();
+                                    host.paint();
                                 }
-                                host.paint();
                             }
+                            return 0;
                         }
-                        return 0;
                     }
                 }
                 return 0;
@@ -3986,6 +4795,7 @@ mod imp {
                             let limit = match field {
                                 TextFieldId::FocusCustom => 3,
                                 TextFieldId::TransferNote => 4000,
+                                TextFieldId::AiPrompt => 2000,
                             };
                             if allowed {
                                 if let Some(buf) = host.active_text_mut() {
@@ -4022,7 +4832,7 @@ mod imp {
                     }
                     TIMER_TOUR_START => {
                         unsafe { KillTimer(hwnd, TIMER_TOUR_START) };
-                        if !host.vm.config.onboarded
+                        if (!host.vm.config.onboarded || host.vm.config.last_seen_version != APP_VERSION)
                             && !host.vm.expanded
                             && !host.hidden_for_fullscreen
                             && host.vm.tour_step.is_none()
@@ -4148,8 +4958,21 @@ mod imp {
                 return 0;
             }
             WM_HOTKEY => {
+                if host.dialog_open {
+                    return 0;
+                }
                 if wparam == HOTKEY_VOICE as usize {
                     host.toggle_voice_type();
+                } else if wparam == HOTKEY_AI as usize {
+                    host.hidden_for_fullscreen = false;
+                    unsafe { ShowWindow(hwnd, SW_SHOWNOACTIVATE) };
+                    host.ensure_topmost();
+                    host.open_tab(Tab::Ai, true);
+                    if !host.vm.config.ai_api_key.trim().is_empty() {
+                        host.vm.focused_field = Some(TextFieldId::AiPrompt);
+                        host.set_keyboard_active(true);
+                    }
+                    host.paint();
                 }
                 return 0;
             }
@@ -4222,9 +5045,17 @@ mod imp {
             WM_DPICHANGED => {
                 let new_dpi = (wparam & 0xFFFF) as f32;
                 if new_dpi > 0.0 {
-                    host.dpi_scale = new_dpi / 96.0;
+                    host.dpi_scale = (new_dpi / 96.0).clamp(0.75, 4.0);
+                    host.release_dib_cache();
+                    host.renderer.invalidate_all();
                     host.paint();
                 }
+                return 0;
+            }
+            0x0215 => {
+                // WM_CAPTURECHANGED: release scrub state if another window stole mouse capture
+                host.cancel_scrub_drag(false);
+                host.paint();
                 return 0;
             }
             WM_QUIT_ALL => {
@@ -4232,6 +5063,15 @@ mod imp {
                 return 0;
             }
             WM_DESTROY => {
+                host.cancel_scrub_drag(true);
+                if host.voice_hotkey_registered {
+                    unsafe { let _ = UnregisterHotKey(hwnd, HOTKEY_VOICE); }
+                    host.voice_hotkey_registered = false;
+                }
+                if host.ai_hotkey_registered {
+                    unsafe { let _ = UnregisterHotKey(hwnd, HOTKEY_AI); }
+                    host.ai_hotkey_registered = false;
+                }
                 host.remove_tray_icon();
                 unsafe { PostQuitMessage(0) };
                 return 0;
@@ -4292,14 +5132,64 @@ pub fn render_preview_suite(out_dir: &std::path::Path) -> std::io::Result<()> {
     let mut renderer = IslandRenderer::new();
     let mut hits = Vec::new();
     let mut cfg = UiConfig::default();
-    cfg.language = "en".into();
+    cfg.language = "id".into();
+    cfg.glass_theme = "ambient".into();
     let mut vm = IslandViewModel::new(cfg);
     vm.memory = MemoryMetrics { private_bytes: 3_600_000, working_set_bytes: 7_200_000, private_mb: 3.5, working_set_mb: 0.6 };
     vm.battery_pct = Some(88);
     vm.battery_charging = true;
     vm.mic_muted = Some(false);
 
-    let save_shot = |renderer: &mut IslandRenderer, vm: &IslandViewModel, hits: &mut Vec<_>, name: &str| -> std::io::Result<()> {
+    // 10 distinct stylized album cover palettes so every feature shot glows in a unique Ambient color
+    let make_cover = |idx: usize| -> (u32, u32, Vec<u8>) {
+        const PALETTES: &[((f32, f32, f32), (f32, f32, f32), (f32, f32, f32))] = &[
+            ((24.0, 178.0, 128.0), (14.0, 74.0, 62.0), (148.0, 245.0, 206.0)),  // 0: Emerald
+            ((232.0, 48.0, 68.0), (108.0, 18.0, 42.0), (255.0, 164.0, 140.0)),  // 1: Crimson
+            ((42.0, 118.0, 242.0), (24.0, 44.0, 128.0), (142.0, 208.0, 255.0)), // 2: Sapphire
+            ((156.0, 74.0, 242.0), (62.0, 24.0, 118.0), (222.0, 168.0, 255.0)), // 3: Violet
+            ((242.0, 148.0, 36.0), (124.0, 52.0, 18.0), (255.0, 218.0, 126.0)), // 4: Amber Gold
+            ((226.0, 58.0, 152.0), (96.0, 22.0, 76.0), (255.0, 164.0, 214.0)),  // 5: Rose Magenta
+            ((22.0, 186.0, 198.0), (16.0, 68.0, 88.0), (148.0, 242.0, 248.0)),  // 6: Oceanic Teal
+            ((244.0, 94.0, 66.0), (118.0, 34.0, 46.0), (255.0, 192.0, 154.0)),  // 7: Coral Sunset
+            ((86.0, 98.0, 244.0), (32.0, 36.0, 124.0), (176.0, 186.0, 255.0)),  // 8: Royal Indigo
+            ((64.0, 202.0, 114.0), (22.0, 82.0, 54.0), (182.0, 250.0, 196.0)),  // 9: Mint Jade
+        ];
+        let (c1, c2, hi) = PALETTES[idx % PALETTES.len()];
+        let w = 96u32;
+        let h = 96u32;
+        let mut buf = vec![0u8; (w * h * 4) as usize];
+        for py in 0..h {
+            let v = py as f32 / (h - 1) as f32;
+            for px in 0..w {
+                let u = px as f32 / (w - 1) as f32;
+                let diag = (u * 0.55 + v * 0.45).clamp(0.0, 1.0);
+                let dx = u - 0.32;
+                let dy = v - 0.30;
+                let orb = (1.0 - (dx * dx + dy * dy).sqrt() * 2.1).clamp(0.0, 1.0).powi(2);
+                let ring_d = ((u - 0.5).hypot(v - 0.5) - 0.28).abs();
+                let ring = (1.0 - ring_d * 24.0).clamp(0.0, 1.0) * 0.22;
+                let r = (c1.0 * (1.0 - diag) + c2.0 * diag + hi.0 * (orb * 0.42 + ring)).clamp(0.0, 255.0) as u8;
+                let g = (c1.1 * (1.0 - diag) + c2.1 * diag + hi.1 * (orb * 0.42 + ring)).clamp(0.0, 255.0) as u8;
+                let b = (c1.2 * (1.0 - diag) + c2.2 * diag + hi.2 * (orb * 0.42 + ring)).clamp(0.0, 255.0) as u8;
+                let i = ((py * w + px) * 4) as usize;
+                buf[i] = r;
+                buf[i + 1] = g;
+                buf[i + 2] = b;
+                buf[i + 3] = 255;
+            }
+        }
+        (w, h, buf)
+    };
+
+    let mut pal_idx = 0usize;
+    let mut save_shot = |renderer: &mut IslandRenderer, vm: &mut IslandViewModel, hits: &mut Vec<_>, name: &str, rotate_ambient: bool| -> std::io::Result<()> {
+        if rotate_ambient {
+            vm.config.glass_theme = "ambient".into();
+            vm.album_rgba = Some(make_cover(pal_idx));
+            vm.sync_album_accent_target(true);
+            pal_idx = (pal_idx + 1) % 10;
+        }
+        renderer.invalidate_all();
         let (pm, _, _) = renderer.render(vm, 2.0, hits);
         let w = pm.width();
         let h = pm.height();
@@ -4308,9 +5198,9 @@ pub fn render_preview_suite(out_dir: &std::path::Path) -> std::io::Result<()> {
         let ch = h + pad * 2;
         let mut out = vec![0u8; (cw * ch * 4) as usize];
         for px in out.chunks_exact_mut(4) {
-            px[0] = 248;
-            px[1] = 248;
-            px[2] = 245;
+            px[0] = 255;
+            px[1] = 255;
+            px[2] = 255;
             px[3] = 255;
         }
         let src = pm.data();
@@ -4331,7 +5221,7 @@ pub fn render_preview_suite(out_dir: &std::path::Path) -> std::io::Result<()> {
     };
 
     vm.clock_text = "13:40".into();
-    save_shot(&mut renderer, &vm, &mut hits, "01-idle-pill.png")?;
+    save_shot(&mut renderer, &mut vm, &mut hits, "01-idle-pill.png", true)?;
 
     let cover_w = 96u32;
     let cover_h = 96u32;
@@ -4376,10 +5266,11 @@ pub fn render_preview_suite(out_dir: &std::path::Path) -> std::io::Result<()> {
         playing: true,
         ..Default::default()
     };
+    vm.sync_album_accent_target(true);
     vm.lyrics = vec![
-        crate::state::LyricLine { seconds: 90.0, text: "Round your city, round the clock".into() },
-        crate::state::LyricLine { seconds: 96.0, text: "Everybody needs you right here now".into() },
-        crate::state::LyricLine { seconds: 102.0, text: "No, you can't make everybody equal".into() },
+        crate::state::LyricLine { seconds: 90.0, text: "Round your city, round the clock".into(), words: Vec::new() },
+        crate::state::LyricLine { seconds: 96.0, text: "Everybody needs you right here now".into(), words: Vec::new() },
+        crate::state::LyricLine { seconds: 102.0, text: "No, you can't make everybody equal".into(), words: Vec::new() },
     ];
     vm.lyric_active_idx = Some(1);
     vm.lyric_prev_idx = Some(0);
@@ -4392,20 +5283,20 @@ pub fn render_preview_suite(out_dir: &std::path::Path) -> std::io::Result<()> {
     vm.cur_w = lw_p;
     vm.cur_h = lh_p;
     vm.cur_r = lh_p * 0.5;
-    save_shot(&mut renderer, &vm, &mut hits, "02-media-pill.png")?;
+    save_shot(&mut renderer, &mut vm, &mut hits, "02-media-pill.png", true)?;
 
     let saved_lyrics = vm.lyrics.clone();
     vm.lyrics = vec![
-        crate::state::LyricLine { seconds: 90.0, text: "一群嗜血的蚂蚁被腐肉所吸引".into() },
-        crate::state::LyricLine { seconds: 96.0, text: "为你弹奏肖邦的夜曲".into() },
-        crate::state::LyricLine { seconds: 102.0, text: "纪念我死去的爱情".into() },
+        crate::state::LyricLine { seconds: 90.0, text: "一群嗜血的蚂蚁被腐肉所吸引".into(), words: Vec::new() },
+        crate::state::LyricLine { seconds: 96.0, text: "为你弹奏肖邦的夜曲".into(), words: Vec::new() },
+        crate::state::LyricLine { seconds: 102.0, text: "纪念我死去的爱情".into(), words: Vec::new() },
     ];
     vm.lyric_pill_w = renderer.measure_lyric_pill_w("为你弹奏肖邦的夜曲", 2.0);
     let (cw_m, ch_m) = vm.compact_base_size();
     vm.cur_w = cw_m;
     vm.cur_h = ch_m;
     vm.cur_r = ch_m * 0.5;
-    save_shot(&mut renderer, &vm, &mut hits, "02g-mandarin-pill.png")?;
+    save_shot(&mut renderer, &mut vm, &mut hits, "02g-mandarin-pill.png", true)?;
     vm.lyrics = saved_lyrics;
     vm.lyric_pill_w = renderer.measure_lyric_pill_w("Everybody needs you right here now", 2.0);
 
@@ -4415,7 +5306,7 @@ pub fn render_preview_suite(out_dir: &std::path::Path) -> std::io::Result<()> {
     vm.cur_h = mh;
     vm.cur_r = mh * 0.5;
     vm.cur_y = 0.0;
-    save_shot(&mut renderer, &vm, &mut hits, "02b-mini-pill.png")?;
+    save_shot(&mut renderer, &mut vm, &mut hits, "02b-mini-pill.png", true)?;
 
     let saved_media = vm.media.clone();
     vm.media = MediaSnapshot::default();
@@ -4424,7 +5315,7 @@ pub fn render_preview_suite(out_dir: &std::path::Path) -> std::io::Result<()> {
     vm.cur_h = ih;
     vm.cur_r = ih * 0.5;
     vm.cur_y = 0.0;
-    save_shot(&mut renderer, &vm, &mut hits, "02c-mini-idle.png")?;
+    save_shot(&mut renderer, &mut vm, &mut hits, "02c-mini-idle.png", true)?;
     vm.peek_retracted = false;
     vm.cur_y = 4.0;
 
@@ -4432,10 +5323,10 @@ pub fn render_preview_suite(out_dir: &std::path::Path) -> std::io::Result<()> {
     vm.cur_w = HUD_W;
     vm.cur_h = HUD_H;
     vm.cur_r = 18.0;
-    save_shot(&mut renderer, &vm, &mut hits, "02d-hud-volume.png")?;
+    save_shot(&mut renderer, &mut vm, &mut hits, "02d-hud-volume.png", true)?;
 
     vm.hud = Some(HudKind::Charger { pct: 86, charging: true });
-    save_shot(&mut renderer, &vm, &mut hits, "02e-hud-charger.png")?;
+    save_shot(&mut renderer, &mut vm, &mut hits, "02e-hud-charger.png", true)?;
     vm.hud = None;
 
     vm.downloads = vec![DownloadView {
@@ -4446,7 +5337,7 @@ pub fn render_preview_suite(out_dir: &std::path::Path) -> std::io::Result<()> {
     vm.cur_w = ACTIVE_W;
     vm.cur_h = ACTIVE_H;
     vm.cur_r = 18.0;
-    save_shot(&mut renderer, &vm, &mut hits, "02f-live-download.png")?;
+    save_shot(&mut renderer, &mut vm, &mut hits, "02f-live-download.png", true)?;
     vm.downloads.clear();
     vm.media = saved_media;
 
@@ -4457,7 +5348,7 @@ pub fn render_preview_suite(out_dir: &std::path::Path) -> std::io::Result<()> {
     vm.cur_w = ew;
     vm.cur_h = eh;
     vm.cur_r = er;
-    save_shot(&mut renderer, &vm, &mut hits, "03-expanded-music.png")?;
+    save_shot(&mut renderer, &mut vm, &mut hits, "03-expanded-music.png", true)?;
 
     vm.active_tab = Tab::Transfer;
     let (ew, eh, er) = vm.expanded_size();
@@ -4476,7 +5367,7 @@ pub fn render_preview_suite(out_dir: &std::path::Path) -> std::io::Result<()> {
         ShelfFileView { id: "1".into(), name: "Design-Spec-v2.pdf".into(), bytes: 2_450_000, incoming: false, shared: true },
         ShelfFileView { id: "2".into(), name: "IMG_4821.HEIC".into(), bytes: 4_120_000, incoming: true, shared: false },
     ];
-    save_shot(&mut renderer, &vm, &mut hits, "04-expanded-transfer.png")?;
+    save_shot(&mut renderer, &mut vm, &mut hits, "04-expanded-transfer.png", true)?;
 
     vm.active_tab = Tab::Focus;
     let (ew, eh, er) = vm.expanded_size();
@@ -4485,7 +5376,14 @@ pub fn render_preview_suite(out_dir: &std::path::Path) -> std::io::Result<()> {
     vm.cur_r = er;
     vm.timer_seconds = 19 * 60 + 42;
     vm.timer_running = true;
-    save_shot(&mut renderer, &vm, &mut hits, "05-expanded-focus.png")?;
+    save_shot(&mut renderer, &mut vm, &mut hits, "05-expanded-focus.png", true)?;
+
+    vm.active_tab = Tab::Capture;
+    let (ew, eh, er) = vm.expanded_size();
+    vm.cur_w = ew;
+    vm.cur_h = eh;
+    vm.cur_r = er;
+    save_shot(&mut renderer, &mut vm, &mut hits, "05b-expanded-capture.png", true)?;
 
     vm.active_tab = Tab::Controls;
     vm.control_sub = 0;
@@ -4500,7 +5398,7 @@ pub fn render_preview_suite(out_dir: &std::path::Path) -> std::io::Result<()> {
     vm.cur_w = ew;
     vm.cur_h = eh;
     vm.cur_r = er;
-    save_shot(&mut renderer, &vm, &mut hits, "06b-expanded-controls-system.png")?;
+    save_shot(&mut renderer, &mut vm, &mut hits, "06b-expanded-controls-system.png", true)?;
 
     vm.active_tab = Tab::Settings;
     let (ew, eh, er) = vm.expanded_size();
@@ -4518,7 +5416,7 @@ pub fn render_preview_suite(out_dir: &std::path::Path) -> std::io::Result<()> {
         notes: "144 Hz Apple Dynamic Island".into(),
         repo: "fibzzyy/luna-land".into(),
     });
-    save_shot(&mut renderer, &vm, &mut hits, "06-expanded-settings-update.png")?;
+    save_shot(&mut renderer, &mut vm, &mut hits, "06-expanded-settings-update.png", true)?;
 
     vm.expanded = false;
     vm.tour_step = Some(0);
@@ -4526,14 +5424,14 @@ pub fn render_preview_suite(out_dir: &std::path::Path) -> std::io::Result<()> {
     vm.cur_w = ow;
     vm.cur_h = oh;
     vm.cur_r = or;
-    save_shot(&mut renderer, &vm, &mut hits, "06c-tour-welcome.png")?;
+    save_shot(&mut renderer, &mut vm, &mut hits, "06c-tour-welcome.png", true)?;
 
     vm.tour_step = Some(2);
     let (ow, oh, or) = vm.overlay_size();
     vm.cur_w = ow;
     vm.cur_h = oh;
     vm.cur_r = or;
-    save_shot(&mut renderer, &vm, &mut hits, "06d-tour-step.png")?;
+    save_shot(&mut renderer, &mut vm, &mut hits, "06d-tour-step.png", true)?;
 
     vm.tour_step = None;
     vm.update_banner = Some(crate::island_ui::UpdateBannerState {
@@ -4547,7 +5445,7 @@ pub fn render_preview_suite(out_dir: &std::path::Path) -> std::io::Result<()> {
     vm.cur_w = ow;
     vm.cur_h = oh;
     vm.cur_r = or;
-    save_shot(&mut renderer, &vm, &mut hits, "06e-update-banner.png")?;
+    save_shot(&mut renderer, &mut vm, &mut hits, "06e-update-banner.png", true)?;
 
     vm.update_banner = None;
     vm.expanded = true;
@@ -4582,7 +5480,7 @@ pub fn render_preview_suite(out_dir: &std::path::Path) -> std::io::Result<()> {
     vm.cur_w = ew;
     vm.cur_h = eh;
     vm.cur_r = er;
-    save_shot(&mut renderer, &vm, &mut hits, "06g-notifications-tab.png")?;
+    save_shot(&mut renderer, &mut vm, &mut hits, "06g-notifications-tab.png", true)?;
 
     // v0.4.0 visual QA shots: Idle Clock + Date, Translated Lyric Pill, Expanded Music v0.4.0
     vm.expanded = false;
@@ -4600,7 +5498,7 @@ pub fn render_preview_suite(out_dir: &std::path::Path) -> std::io::Result<()> {
     vm.cur_w = cw;
     vm.cur_h = ch;
     vm.cur_r = ch * 0.5;
-    save_shot(&mut renderer, &vm, &mut hits, "15-idle-clock-date.png")?;
+    save_shot(&mut renderer, &mut vm, &mut hits, "15-idle-clock-date.png", true)?;
 
     vm.config.clock_show_date = false;
     vm.config.lyrics_translate = true;
@@ -4611,9 +5509,9 @@ pub fn render_preview_suite(out_dir: &std::path::Path) -> std::io::Result<()> {
     vm.media.duration = 307.0;
     vm.media.position = 91.2;
     vm.lyrics = vec![
-        crate::state::LyricLine { seconds: 86.0, text: "New beginnings, ahh".into() },
-        crate::state::LyricLine { seconds: 90.0, text: "Round your city, round the clock".into() },
-        crate::state::LyricLine { seconds: 95.0, text: "Everybody needs you".into() },
+        crate::state::LyricLine { seconds: 86.0, text: "New beginnings, ahh".into(), words: Vec::new() },
+        crate::state::LyricLine { seconds: 90.0, text: "Round your city, round the clock".into(), words: Vec::new() },
+        crate::state::LyricLine { seconds: 95.0, text: "Everybody needs you".into(), words: Vec::new() },
     ];
     vm.lyric_translations = vec![
         "Awal yang baru, ahh".into(),
@@ -4656,7 +5554,7 @@ pub fn render_preview_suite(out_dir: &std::path::Path) -> std::io::Result<()> {
     vm.cur_w = cw;
     vm.cur_h = ch;
     vm.cur_r = ch * 0.5;
-    save_shot(&mut renderer, &vm, &mut hits, "16-lyric-translated-pill.png")?;
+    save_shot(&mut renderer, &mut vm, &mut hits, "16-lyric-translated-pill.png", true)?;
 
     vm.expanded = true;
     vm.active_tab = Tab::Music;
@@ -4665,7 +5563,7 @@ pub fn render_preview_suite(out_dir: &std::path::Path) -> std::io::Result<()> {
     vm.cur_w = ew;
     vm.cur_h = eh;
     vm.cur_r = er;
-    save_shot(&mut renderer, &vm, &mut hits, "17-expanded-music-v040.png")?;
+    save_shot(&mut renderer, &mut vm, &mut hits, "17-expanded-music-v040.png", true)?;
     vm.config.lyrics_translate = false;
     vm.lyric_translations.clear();
     vm.lyric_candidates.clear();
@@ -4682,7 +5580,7 @@ pub fn render_preview_suite(out_dir: &std::path::Path) -> std::io::Result<()> {
     vm.cur_w = cw;
     vm.cur_h = ch;
     vm.cur_r = ch * 0.5;
-    save_shot(&mut renderer, &vm, &mut hits, "11-audio-device-hud.png")?;
+    save_shot(&mut renderer, &mut vm, &mut hits, "11-audio-device-hud.png", true)?;
 
     vm.hud = None;
     vm.voice_state = crate::island_ui::VoiceUiState::Recording {
@@ -4694,7 +5592,7 @@ pub fn render_preview_suite(out_dir: &std::path::Path) -> std::io::Result<()> {
     vm.cur_w = cw;
     vm.cur_h = ch;
     vm.cur_r = ch * 0.5;
-    save_shot(&mut renderer, &vm, &mut hits, "12-voice-recording-pill.png")?;
+    save_shot(&mut renderer, &mut vm, &mut hits, "12-voice-recording-pill.png", true)?;
 
     vm.voice_state = crate::island_ui::VoiceUiState::Idle;
     vm.expanded = true;
@@ -4727,7 +5625,7 @@ pub fn render_preview_suite(out_dir: &std::path::Path) -> std::io::Result<()> {
     vm.cur_w = ew;
     vm.cur_h = eh;
     vm.cur_r = er;
-    save_shot(&mut renderer, &vm, &mut hits, "13-controls-audio-switcher.png")?;
+    save_shot(&mut renderer, &mut vm, &mut hits, "13-controls-audio-switcher.png", true)?;
 
     vm.control_sub = 2;
     vm.voice_ai_ready = true;
@@ -4735,7 +5633,163 @@ pub fn render_preview_suite(out_dir: &std::path::Path) -> std::io::Result<()> {
         "Halo semuanya, ini fitur ketik suara lokal di Luna Land v0.3.0.".into(),
         "Press Alt+Shift+Space to dictate directly into any Windows app.".into(),
     ];
-    save_shot(&mut renderer, &vm, &mut hits, "14-controls-voice-type.png")?;
+    save_shot(&mut renderer, &mut vm, &mut hits, "14-controls-voice-type.png", true)?;
+
+    // v0.5.0 visual QA & promo shots on pure #FFFFFF white background
+    vm.expanded = true;
+    vm.active_tab = Tab::Music;
+    vm.content_alpha = 1.0;
+    vm.media.available = true;
+    vm.media.playing = true;
+    vm.media.title = "Nights".into();
+    vm.media.artist = "Frank Ocean".into();
+    vm.media.duration = 307.0;
+    vm.media.position = 98.0;
+    let (ew, eh, er) = vm.expanded_size();
+    vm.cur_w = ew;
+    vm.cur_h = eh;
+    vm.cur_r = er;
+    for (theme, fname, phase) in [
+        ("obsidian", "18-theme-obsidian.png", 1.4),
+        ("ambient", "19-theme-ambient-emerald.png", 1.8),
+        ("midnight", "20-theme-midnight.png", 1.2),
+        ("aurora", "21-theme-aurora.png", 1.6),
+    ] {
+        vm.config.glass_theme = theme.into();
+        vm.eq_phase = phase;
+        renderer.invalidate_expanded();
+        save_shot(&mut renderer, &mut vm, &mut hits, fname, false)?;
+    }
+
+    // Compact pill in Ambient on pure white
+    vm.expanded = false;
+    vm.config.glass_theme = "ambient".into();
+    vm.eq_phase = 1.8;
+    vm.lyric_pill_w = renderer.measure_lyric_pill_w("Everybody needs you right here now", 2.0);
+    let (cw_g, ch_g) = vm.compact_base_size();
+    vm.cur_w = cw_g;
+    vm.cur_h = ch_g;
+    vm.cur_r = ch_g * 0.5;
+    renderer.invalidate_compact();
+    save_shot(&mut renderer, &mut vm, &mut hits, "22-theme-ambient-pill.png", true)?;
+
+    // Flush Notch (both compact and expanded) in Ambient on pure white
+    vm.config.notch_mode = true;
+    vm.cur_y = 0.0;
+    vm.config.glass_theme = "ambient".into();
+    vm.expanded = false;
+    let (cw_n, ch_n) = vm.compact_base_size();
+    vm.cur_w = cw_n;
+    vm.cur_h = ch_n;
+    vm.cur_r = ch_n * 0.5;
+    renderer.invalidate_compact();
+    save_shot(&mut renderer, &mut vm, &mut hits, "23-flush-notch-compact.png", true)?;
+
+    vm.expanded = true;
+    let (ew_n, eh_n, er_n) = vm.expanded_size();
+    vm.cur_w = ew_n;
+    vm.cur_h = eh_n;
+    vm.cur_r = er_n;
+    renderer.invalidate_expanded();
+    save_shot(&mut renderer, &mut vm, &mut hits, "24-flush-notch-expanded.png", true)?;
+    vm.config.notch_mode = false;
+    vm.cur_y = 4.0;
+
+    // v0.5.0 Ambient crimson album + interactive scrubber knob preview
+    let mut red_cover = vec![0u8; (96 * 96 * 4) as usize];
+    for py in 0..96u32 {
+        for px in 0..96u32 {
+            let i = ((py * 96 + px) * 4) as usize;
+            let t = py as f32 / 95.0;
+            red_cover[i] = (232.0 - 52.0 * t) as u8;
+            red_cover[i + 1] = (46.0 + 36.0 * t) as u8;
+            red_cover[i + 2] = (54.0 + 28.0 * t) as u8;
+            red_cover[i + 3] = 255;
+        }
+    }
+    vm.album_rgba = Some((96, 96, red_cover));
+    vm.media.title = "Die For You".into();
+    vm.media.artist = "The Weeknd".into();
+    vm.media.duration = 260.0;
+    vm.media.position = 151.0;
+    vm.scrub_preview_ratio = Some(0.58);
+    vm.sync_album_accent_target(true);
+    vm.config.glass_theme = "ambient".into();
+    vm.active_tab = Tab::Music;
+    let (ew, eh, er) = vm.expanded_size();
+    vm.cur_w = ew;
+    vm.cur_h = eh;
+    vm.cur_r = er;
+    renderer.invalidate_expanded();
+    save_shot(&mut renderer, &mut vm, &mut hits, "25-music-scrubber-ambient-crimson.png", true)?;
+    vm.scrub_preview_ratio = None;
+
+    // v0.5.0 Ambient sapphire album
+    let mut blue_cover = vec![0u8; (96 * 96 * 4) as usize];
+    for py in 0..96u32 {
+        for px in 0..96u32 {
+            let i = ((py * 96 + px) * 4) as usize;
+            let t = py as f32 / 95.0;
+            blue_cover[i] = (32.0 + 34.0 * t) as u8;
+            blue_cover[i + 1] = (108.0 + 48.0 * t) as u8;
+            blue_cover[i + 2] = (238.0 - 24.0 * t) as u8;
+            blue_cover[i + 3] = 255;
+        }
+    }
+    vm.album_rgba = Some((96, 96, blue_cover));
+    vm.media.title = "Midnight City".into();
+    vm.media.artist = "M83".into();
+    vm.sync_album_accent_target(true);
+    renderer.invalidate_expanded();
+    save_shot(&mut renderer, &mut vm, &mut hits, "26-music-ambient-sapphire.png", true)?;
+
+    // v0.5.0 Tab AI (BYOK setup + multi-turn chatbot) in Indonesian
+    vm.config.language = "id".into();
+    vm.config.glass_theme = "ambient".into();
+    vm.active_tab = Tab::Ai;
+    let (ew, eh, er) = vm.expanded_size();
+    vm.cur_w = ew;
+    vm.cur_h = eh;
+    vm.cur_r = er;
+    vm.config.ai_provider = "gemini".into();
+    vm.config.ai_api_key.clear();
+    vm.ai_messages.clear();
+    renderer.invalidate_expanded();
+    save_shot(&mut renderer, &mut vm, &mut hits, "27-ai-byok-setup.png", true)?;
+
+    vm.config.ai_api_key = "AIzaSyDemoKeyMaskingSafe9xQ".into();
+    vm.ai_messages = vec![
+        (true, "Bedanya RAM sama ROM dalam 1 kalimat?".into()),
+        (false, "RAM adalah memori sementara yang cepat untuk menjalankan aplikasi aktif, sedangkan ROM adalah memori permanen tempat data sistem tersimpan meski perangkat dimatikan.".into()),
+        (true, "Kasih contohnya dong".into()),
+        (false, "Contoh RAM: 16 GB DDR5 di laptop untuk buka Chrome dan game. Contoh ROM: chip BIOS/UEFI yang menyalakan Windows saat booting.".into()),
+    ];
+    vm.ai_scroll = 0.0;
+    renderer.invalidate_expanded();
+    save_shot(&mut renderer, &mut vm, &mut hits, "28-ai-chatbot-multiturn.png", true)?;
+
+    // v0.5.0 Controls -> File (8 Convert & Compress tools with vector arrows)
+    vm.active_tab = Tab::Controls;
+    vm.control_sub = 5;
+    vm.convert_quality = 70;
+    vm.convert_status = "LAPRAKIDK9.docx · 136.5 KB".into();
+    vm.convert_out_dir = Some(std::path::PathBuf::from("."));
+    let (ew, eh, er) = vm.expanded_size();
+    vm.cur_w = ew;
+    vm.cur_h = eh;
+    vm.cur_r = er;
+    renderer.invalidate_expanded();
+    save_shot(&mut renderer, &mut vm, &mut hits, "29-controls-file-convert.png", true)?;
+
+    // v0.5.0 Controls -> Clipboard 200
+    vm.control_sub = 3;
+    vm.clips = vec![
+        "https://github.com/fibzzyy/luna-land".into(),
+        "Kode OTP kamu: 849201 (berlaku 5 menit)".into(),
+        "Alt+Shift+A untuk buka AI Chatbot di Dynamic Island".into(),
+    ];
+    renderer.invalidate_expanded();
+    save_shot(&mut renderer, &mut vm, &mut hits, "30-controls-clipboard-200.png", true)?;
 
     crate::app_win::render_app_previews(out_dir)?;
 

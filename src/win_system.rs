@@ -312,7 +312,7 @@ mod imp {
             if count == 0 {
                 return Err("Timeout".into());
             }
-            let reply = &*(reply_buf.as_ptr() as *const ICMP_ECHO_REPLY);
+            let reply = std::ptr::read_unaligned(reply_buf.as_ptr() as *const ICMP_ECHO_REPLY);
             if reply.Status != 0 {
                 return Err(format!("ICMP err {}", reply.Status));
             }
@@ -1097,6 +1097,10 @@ mod imp {
                 return Err("Failed to acquire screen DC".into());
             }
             let mem_dc = CreateCompatibleDC(screen_dc);
+            if mem_dc.is_null() {
+                ReleaseDC(std::ptr::null_mut(), screen_dc);
+                return Err("Failed to create memory DC".into());
+            }
             let bmi = BITMAPINFO {
                 bmiHeader: BITMAPINFOHEADER {
                     biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,

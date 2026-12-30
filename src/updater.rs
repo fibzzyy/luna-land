@@ -338,6 +338,7 @@ pub fn clean_track_query(raw: &str) -> String {
 
 fn norm_tokens(text: &str) -> Vec<String> {
     let mut out = Vec::new();
+    let mut all_tokens = Vec::new();
     let mut cur = String::new();
     for ch in text.chars() {
         if ch.is_alphanumeric() {
@@ -345,17 +346,25 @@ fn norm_tokens(text: &str) -> Vec<String> {
                 cur.push(lc);
             }
         } else if !cur.is_empty() {
-            if cur.len() >= 2 || !cur.is_ascii() {
-                out.push(std::mem::take(&mut cur));
-            } else {
-                cur.clear();
+            let tok = std::mem::take(&mut cur);
+            if tok.len() >= 2 || !tok.is_ascii() {
+                out.push(tok.clone());
             }
+            all_tokens.push(tok);
         }
     }
-    if !cur.is_empty() && (cur.len() >= 2 || !cur.is_ascii()) {
-        out.push(cur);
+    if !cur.is_empty() {
+        if cur.len() >= 2 || !cur.is_ascii() {
+            out.push(cur.clone());
+        }
+        all_tokens.push(cur);
     }
-    out
+    // Preserve 1-char titles like "U", "I", "X", "7" instead of returning empty tokens
+    if out.is_empty() {
+        all_tokens
+    } else {
+        out
+    }
 }
 
 fn token_overlap_ratio(needle: &str, haystack: &str) -> f64 {
@@ -366,6 +375,22 @@ fn token_overlap_ratio(needle: &str, haystack: &str) -> f64 {
     }
     let hits = a.iter().filter(|tok| b.contains(tok)).count();
     hits as f64 / a.len() as f64
+}
+
+fn contains_word_phrase(haystack_lower: &str, phrase: &str) -> bool {
+    let bytes = haystack_lower.as_bytes();
+    let plen = phrase.len();
+    let mut start = 0;
+    while let Some(pos) = haystack_lower[start..].find(phrase) {
+        let abs = start + pos;
+        let left_ok = abs == 0 || !bytes[abs - 1].is_ascii_alphanumeric();
+        let right_ok = abs + plen >= bytes.len() || !bytes[abs + plen].is_ascii_alphanumeric();
+        if left_ok && right_ok {
+            return true;
+        }
+        start = abs + 1;
+    }
+    false
 }
 
 fn variant_penalty(query_full: &str, cand_full: &str) -> f64 {
@@ -383,13 +408,22 @@ fn variant_penalty(query_full: &str, cand_full: &str) -> f64 {
         "cover",
         "8d",
         "pitched",
+        "radio edit",
+        "extended",
+        "tv size",
+        "short ver",
+        "unplugged",
+        "concert",
+        "lofi",
+        "lo-fi",
+        "mashup",
     ];
     let q = query_full.to_ascii_lowercase();
     let c = cand_full.to_ascii_lowercase();
     let mut pen = 0.0;
     for v in VARIANTS {
-        let q_has = q.contains(v);
-        let c_has = c.contains(v);
+        let q_has = contains_word_phrase(&q, v);
+        let c_has = contains_word_phrase(&c, v);
         if c_has && !q_has {
             pen += 18.0;
         } else if q_has && !c_has {
@@ -407,8 +441,15 @@ fn lyric_max_raw_timestamp(lrc: &str) -> Option<f64> {
             let Some(end) = rest.find(']') else { break };
             let tag = &rest[..end];
             if let Some((m, sec)) = tag.split_once(':') {
-                if let (Ok(mm), Ok(ss)) = (m.trim().parse::<f64>(), sec.trim().parse::<f64>()) {
+                if let (Ok(mm), Ok(ss)) = (m.trim().parse::<f64>(), sec.replace(':', ".").trim().parse::<f64>()) {
                     let t = mm * 60.0 + ss;
+                    if t.is_finite() && t >= 0.0 {
+                        max_ts = Some(max_ts.map_or(t, |cur| cur.max(t)));
+                    }
+                }
+            } else if let Some((ms_s, dur_s)) = tag.split_once(',') {
+                if let (Ok(ms), Ok(dur)) = (ms_s.trim().parse::<f64>(), dur_s.trim().parse::<f64>()) {
+                    let t = (ms + dur.max(0.0)) / 1000.0;
                     if t.is_finite() && t >= 0.0 {
                         max_ts = Some(max_ts.map_or(t, |cur| cur.max(t)));
                     }
@@ -428,8 +469,8 @@ fn norm_lyric_key(text: &str) -> String {
 }
 
 /// True when two synced LRC files represent essentially the same timing version
-/// (e.g. near-identical LRCLIB reposts shifted by 0.02s - 0.5s).
-fn lyrics_timing_match(a: &str, b: &str) -> bool {
+/// within `tol_sec` (e.g. 0.6s for deduplication, 1.0s for cross-source consensus).
+fn lyrics_timing_match(a: &str, b: &str, tol_sec: f64) -> bool {
     let pa = crate::state::parse_lrc(a);
     let pb = crate::state::parse_lrc(b);
     let mut map_b: std::collections::HashMap<String, Vec<f64>> = std::collections::HashMap::new();
@@ -448,7 +489,7 @@ fn lyrics_timing_match(a: &str, b: &str) -> bool {
         }
         if let Some(times) = map_b.get(&k) {
             checked += 1;
-            if times.iter().any(|t| (t - line.seconds).abs() <= 2.0) {
+            if times.iter().any(|t| (t - line.seconds).abs() <= tol_sec) {
                 matched += 1;
             }
         }
@@ -464,7 +505,7 @@ fn apply_cross_source_consensus_and_dedup(candidates: &mut Vec<LyricCandidate>) 
     for i in 0..n {
         for j in (i + 1)..n {
             if candidates[i].source != candidates[j].source
-                && lyrics_timing_match(&candidates[i].lrc, &candidates[j].lrc)
+                && lyrics_timing_match(&candidates[i].lrc, &candidates[j].lrc, 1.0)
             {
                 has_cross_match[i] = true;
                 has_cross_match[j] = true;
@@ -482,7 +523,7 @@ fn apply_cross_source_consensus_and_dedup(candidates: &mut Vec<LyricCandidate>) 
     for cand in candidates.drain(..) {
         let dup = deduped
             .iter()
-            .any(|existing| existing.lrc.trim() == cand.lrc.trim() || lyrics_timing_match(&existing.lrc, &cand.lrc));
+            .any(|existing| existing.lrc.trim() == cand.lrc.trim() || lyrics_timing_match(&existing.lrc, &cand.lrc, 0.6));
         if !dup {
             deduped.push(cand);
             if deduped.len() >= 5 {
@@ -519,13 +560,19 @@ fn score_lrclib_candidate(
             if last_line.seconds > duration_sec + 6.0 {
                 return None;
             }
+            // Reject pure intro-credit LRCs (e.g. NetEase "[00:01] Composer..." with no actual vocals)
+            if duration_sec >= 60.0 && last_line.seconds < 15.0 {
+                return None;
+            }
             if duration_sec >= 60.0 && last_line.seconds < duration_sec * 0.35 {
                 partial_pen = 15.0;
             }
         }
-        // Catch MV-shifted uploads whose trailing timestamp (even blank end marker) exceeds studio length.
+        // Catch MV-shifted uploads whose trailing timestamp exceeds studio length (no upper-bound hole)
         if let Some(max_raw_ts) = lyric_max_raw_timestamp(lrc) {
-            if max_raw_ts > duration_sec + 0.5 && max_raw_ts <= duration_sec + 6.5 {
+            if max_raw_ts > duration_sec + 6.5 {
+                partial_pen += 12.0;
+            } else if max_raw_ts > duration_sec + 0.5 {
                 partial_pen += 6.0;
             }
         }
@@ -549,8 +596,11 @@ fn score_lrclib_candidate(
             .max(token_overlap_ratio(item_artist, want_artist))
     };
 
-    // Must match at least some part of title unless exact pair matched both
-    if title_sim < 0.25 && artist_sim < 0.5 {
+    // Always require real title overlap so a completely different song by the same artist is never shown
+    if title_sim < 0.25 {
+        return None;
+    }
+    if !want_artist.is_empty() && title_sim < 0.6 && artist_sim < 0.35 {
         return None;
     }
 
@@ -699,7 +749,7 @@ fn fetch_netease_candidates(
         } else {
             token_overlap_ratio(want_artist, &s_artist).max(token_overlap_ratio(&s_artist, want_artist))
         };
-        if t_sim < 0.25 && a_sim < 0.5 {
+        if t_sim < 0.25 || (!want_artist.is_empty() && t_sim < 0.6 && a_sim < 0.35) {
             continue;
         }
         let dur_diff = if has_dur && s_dur >= 15.0 { (s_dur - duration_sec).abs() } else { 8.0 };
@@ -727,11 +777,26 @@ fn fetch_netease_candidates(
         let Ok(lval) = serde_json::from_slice::<serde_json::Value>(&lbytes) else {
             continue;
         };
-        let Some(lrc) = lval
+        if lval.get("nolyric").and_then(|v| v.as_bool()) == Some(true)
+            || lval.get("uncollected").and_then(|v| v.as_bool()) == Some(true)
+        {
+            continue;
+        }
+        // Prefer NetEase YRC word-by-word karaoke timestamps when available (true millisecond syllable sync!)
+        let yrc_opt = lval
+            .get("yrc")
+            .and_then(|y| y.get("lyric"))
+            .and_then(|s| s.as_str())
+            .filter(|s| s.contains("](") && crate::state::parse_yrc(s).len() >= 3);
+        let lrc_opt = lval
             .get("lrc")
             .and_then(|l| l.get("lyric"))
-            .and_then(|s| s.as_str())
-        else {
+            .and_then(|s| s.as_str());
+        let (chosen_lrc, is_word_synced) = if let Some(yrc) = yrc_opt {
+            (yrc, true)
+        } else if let Some(lrc) = lrc_opt {
+            (lrc, false)
+        } else {
             continue;
         };
         if let Some(score) = score_lrclib_candidate(
@@ -744,17 +809,19 @@ fn fetch_netease_candidates(
             &s_artist,
             &s_album,
             s_dur,
-            lrc,
+            chosen_lrc,
             idx,
         ) {
+            // Reward true word-synced YRC so karaoke mode locks millisecond-accurate to the singer's voice!
+            let word_bonus = if is_word_synced { -3.5 } else { 0.5 };
             out.push(LyricCandidate {
-                source: "NetEase".into(),
+                source: if is_word_synced { "NetEase Karaoke".into() } else { "NetEase".into() },
                 track_name: s_name,
                 artist_name: s_artist,
                 album_name: s_album,
                 duration: s_dur,
-                lrc: lrc.to_string(),
-                score: score + 0.5,
+                lrc: chosen_lrc.to_string(),
+                score: score + word_bonus,
             });
         }
     }
@@ -779,15 +846,26 @@ pub fn fetch_auto_lyrics_candidates(
     let raw_full = format!("{title} {artist} {album}");
     let mut candidates: Vec<LyricCandidate> = Vec::new();
 
-    // Parse "Artist - Title" common in YouTube/browser SMTC titles
-    let (eff_title, eff_artist) = if let Some((lhs, rhs)) = clean_title.split_once(" - ") {
+    // Parse "Artist - Title" common in YouTube/browser SMTC titles (including en-dash / em-dash & label channels)
+    let norm_dash_title = clean_title
+        .replace(" \u{2013} ", " - ")
+        .replace(" \u{2014} ", " - ");
+    let (eff_title, eff_artist) = if let Some((lhs, rhs)) = norm_dash_title.split_once(" - ") {
         let lhs = lhs.trim();
         let rhs = rhs.trim();
-        if clean_artist.is_empty()
-            || clean_artist.to_ascii_lowercase().contains("youtube")
-            || clean_artist.to_ascii_lowercase().contains("vevo")
-            || lhs.eq_ignore_ascii_case(&clean_artist)
-        {
+        let rhs_low = rhs.to_ascii_lowercase();
+        let is_version_suffix = rhs_low.contains("remaster")
+            || rhs_low.starts_with("radio edit")
+            || rhs_low.starts_with("single version")
+            || rhs_low.starts_with("album version")
+            || rhs_low.starts_with("from ")
+            || rhs_low == "live"
+            || rhs_low == "acoustic"
+            || rhs_low == "explicit"
+            || rhs_low == "clean";
+        if is_version_suffix {
+            (lhs.to_string(), clean_artist.clone())
+        } else if !lhs.is_empty() && !rhs.is_empty() {
             (rhs.to_string(), lhs.to_string())
         } else {
             (clean_title.clone(), clean_artist.clone())
@@ -840,6 +918,9 @@ pub fn fetch_auto_lyrics_candidates(
         if let Ok(arr) = serde_json::from_slice::<serde_json::Value>(&bytes) {
             if let Some(list) = arr.as_array() {
                 for (idx, item) in list.iter().take(20).enumerate() {
+                    if item.get("instrumental").and_then(|v| v.as_bool()) == Some(true) {
+                        continue;
+                    }
                     let Some(synced) = item.get("syncedLyrics").and_then(|v| v.as_str()) else {
                         continue;
                     };
@@ -884,7 +965,7 @@ pub fn fetch_auto_lyrics_candidates(
     candidates.sort_by(|a, b| a.score.total_cmp(&b.score));
     let mut timing_clusters: Vec<String> = Vec::new();
     for c in &candidates {
-        if !timing_clusters.iter().any(|s| s == c.lrc.trim() || lyrics_timing_match(s, &c.lrc)) {
+        if !timing_clusters.iter().any(|s| s == c.lrc.trim() || lyrics_timing_match(s, &c.lrc, 0.6)) {
             timing_clusters.push(c.lrc.clone());
         }
     }
@@ -1839,9 +1920,32 @@ mod tests {
 [02:58.18] Bagaimana kalau aku tidak baik-baik saja?
 [03:06.26] Terus mengingatmu, memikirkanmu, semua tentang dirimu
 [03:37.95] ";
-        assert!(lyrics_timing_match(lrc_mv_a, lrc_mv_b));
-        assert!(lyrics_timing_match(lrc_studio_lrclib, lrc_studio_netease));
-        assert!(!lyrics_timing_match(lrc_mv_a, lrc_studio_netease));
+        assert!(lyrics_timing_match(lrc_mv_a, lrc_mv_b, 1.0));
+        assert!(lyrics_timing_match(lrc_studio_lrclib, lrc_studio_netease, 1.0));
+        assert!(!lyrics_timing_match(lrc_mv_a, lrc_studio_netease, 1.0));
+
+        // Word-boundary variant penalty must not confuse "Alive"/"Oliver"/"Discover" with live/cover
+        assert_eq!(variant_penalty("Alive Oliver Tree", "Alive Oliver Tree"), 0.0);
+        assert!(variant_penalty("Alive Oliver Tree", "Alive (Live) Oliver Tree") >= 18.0);
+        assert!(variant_penalty("Discover Me", "Discover Me (Cover)") >= 18.0);
+
+        // Same-artist wrong-song (title_sim == 0.0) must be rejected even if artist matches 100%
+        assert!(
+            score_lrclib_candidate(
+                "Nonexistent Song Judika",
+                "Nonexistent Song",
+                "Judika",
+                "",
+                231.8,
+                "Bagaimana Kalau Aku Tidak Baik Baik Saja",
+                "Judika",
+                "",
+                231.8,
+                lrc_studio_netease,
+                0,
+            )
+            .is_none()
+        );
 
         // Even when shifted LRCLIB gets a slightly better raw metadata score,
         // the studio pair agreed across LRCLIB + NetEase AND avoids the over-duration penalty.
