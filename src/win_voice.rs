@@ -505,8 +505,11 @@ mod imp {
                         }
                     }
                     if !stop_flag.load(Ordering::Acquire) {
-                        unsafe {
-                            waveInAddBuffer(hwi, &mut hdrs[i], hdr_sz);
+                        hdrs[i].dw_flags &= !WHDR_DONE;
+                        let rc = unsafe { waveInAddBuffer(hwi, &mut hdrs[i], hdr_sz) };
+                        if rc != 0 {
+                            stop_flag.store(true, Ordering::Release);
+                            break;
                         }
                     }
                 }

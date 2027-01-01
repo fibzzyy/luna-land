@@ -1,6 +1,6 @@
 [package]
 name = "luna-land"
-version = "0.5.0"
+version = "0.5.1"
 edition = "2024"
 description = "Native Apple-style Dynamic Island for Windows (<5 MB idle RAM) with live lyrics, audio switcher, multi-monitor, offline phone transfer, and AI Agent bridge."
 license = "MIT"
@@ -28,6 +28,7 @@ uuid = { version = "1", features = ["v4", "serde"] }
 
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.58", features = [
+  "ApplicationModel",
   "Data_Pdf",
   "Devices_Enumeration",
   "Devices_WiFiDirect",
@@ -37,6 +38,8 @@ windows = { version = "0.58", features = [
   "Security_Credentials",
   "Storage",
   "Storage_Streams",
+  "UI_Notifications",
+  "UI_Notifications_Management",
   "Win32_Devices_FunctionDiscovery",
   "Win32_Devices_Properties",
   "Win32_Foundation",

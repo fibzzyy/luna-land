@@ -745,8 +745,12 @@ Set-Content -Path $pth -Value $lines -Encoding ASCII
 $getpip = Join-Path $base 'get-pip.py'
 Invoke-WebRequest -UseBasicParsing -Uri 'https://bootstrap.pypa.io/get-pip.py' -OutFile $getpip
 & $py $getpip --no-warn-script-location --quiet
+if ($LASTEXITCODE -ne 0) { throw "get-pip failed ($LASTEXITCODE)" }
 Remove-Item $getpip -Force -ErrorAction SilentlyContinue
 & $py -m pip install --no-cache-dir --no-warn-script-location --only-binary=:all: --quiet pdf2docx==0.5.8
+if ($LASTEXITCODE -ne 0) { throw "pip install failed ($LASTEXITCODE)" }
+& $py -c "import pdf2docx"
+if ($LASTEXITCODE -ne 0) { throw "pdf2docx verify failed ($LASTEXITCODE)" }
 Set-Content -Path (Join-Path $base '.ready') -Value 'ok' -Encoding ASCII
 "#;
 
@@ -912,14 +916,21 @@ pub fn office_to_pdf(src: &Path, en: bool) -> Result<ConvertResult, String> {
 $ErrorActionPreference = 'Stop'
 $ppt = $null
 $pres = $null
+$wasVisible = $false
+$prevSec = $null
 try {
     try { $ppt = New-Object -ComObject PowerPoint.Application } catch { Write-Output 'NO_OFFICE'; exit 2 }
+    $wasVisible = ($ppt.Visible -ne 0)
+    $prevSec = $ppt.AutomationSecurity
     $ppt.AutomationSecurity = 3
     $pres = $ppt.Presentations.Open($env:LUNA_SRC, 1, 0, 0)
     $pres.SaveAs($env:LUNA_DST, 32)
 } finally {
     if ($pres -ne $null) { try { $pres.Close() } catch {} }
-    if ($ppt -ne $null) { try { $ppt.Quit() } catch {} }
+    if ($ppt -ne $null) {
+        if ($prevSec -ne $null) { try { $ppt.AutomationSecurity = $prevSec } catch {} }
+        if ((-not $wasVisible) -and ($ppt.Presentations.Count -eq 0)) { try { $ppt.Quit() } catch {} }
+    }
     [GC]::Collect()
     [GC]::WaitForPendingFinalizers()
 }

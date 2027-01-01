@@ -176,12 +176,24 @@ pub fn drain_queue(data_dir: &Path) -> Vec<AgentCommand> {
 
     let mut out = Vec::with_capacity(paths.len());
     for p in paths {
-        if let Ok(raw) = std::fs::read(&p) {
-            if let Ok(cmd) = serde_json::from_slice::<AgentCommand>(&raw) {
-                out.push(cmd);
+        match std::fs::read(&p) {
+            Ok(raw) => {
+                if let Ok(cmd) = serde_json::from_slice::<AgentCommand>(&raw) {
+                    out.push(cmd);
+                }
+                let _ = std::fs::remove_file(&p);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e)
+                if e.raw_os_error() == Some(32)
+                    || e.kind() == std::io::ErrorKind::PermissionDenied =>
+            {
+                // Transient Windows sharing violation: keep file for next drain tick
+            }
+            Err(_) => {
+                let _ = std::fs::remove_file(&p);
             }
         }
-        let _ = std::fs::remove_file(&p);
     }
     out
 }

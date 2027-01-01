@@ -139,8 +139,8 @@ mod imp {
         CloseClipboard, EmptyClipboard, GetClipboardData, OpenClipboard, SetClipboardData,
     };
     use windows_sys::Win32::System::Memory::{
-        GMEM_MOVEABLE, GetProcessHeap, GlobalAlloc, GlobalLock, GlobalUnlock, HeapCompact,
-        SetProcessWorkingSetSizeEx,
+        GMEM_MOVEABLE, GetProcessHeap, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock,
+        HeapCompact, SetProcessWorkingSetSizeEx,
     };
     use windows_sys::Win32::System::Power::{
         GetSystemPowerStatus, SYSTEM_POWER_STATUS, SetSuspendState,
@@ -161,7 +161,7 @@ mod imp {
     };
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{KEYEVENTF_KEYUP, keybd_event};
     use windows_sys::Win32::UI::Shell::{
-        QUNS_PRESENTATION_MODE, QUNS_RUNNING_D3D_FULL_SCREEN,
+        QUNS_ACCEPTS_NOTIFICATIONS, QUNS_PRESENTATION_MODE, QUNS_RUNNING_D3D_FULL_SCREEN,
         SHQueryUserNotificationState, ShellExecuteW,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
@@ -345,7 +345,9 @@ mod imp {
             }
             let w = wr.right - wr.left;
             let h = wr.bottom - wr.top;
-            if !(110..=520).contains(&w) || !(32..=180).contains(&h) {
+            // Tighten Win11 OSD height so ~145px taskbar live-preview thumbnails are never hidden
+            let max_h = if is_win11_osd { 116 } else { 180 };
+            if !(110..=520).contains(&w) || !(32..=max_h).contains(&h) {
                 return false;
             }
             if is_win11_osd {
@@ -619,7 +621,7 @@ mod imp {
                     break;
                 }
                 idx += 1;
-                if idx > 128 {
+                if idx > 1024 {
                     break;
                 }
                 let sub_name = String::from_utf16_lossy(&name_buf[..name_len as usize]);
@@ -749,6 +751,16 @@ mod imp {
             }
             wr.left <= mr.left && wr.top <= mr.top && wr.right >= mr.right && wr.bottom >= mr.bottom
         }
+    }
+
+    pub fn are_popups_suppressed() -> bool {
+        unsafe {
+            let mut state = 0i32;
+            if SHQueryUserNotificationState(&mut state) == 0 && state != QUNS_ACCEPTS_NOTIFICATIONS {
+                return true;
+            }
+        }
+        false
     }
 
     pub fn is_top_edge_covered(self_hwnd: HWND, target_mon: Option<MonitorRect>) -> bool {
@@ -885,10 +897,11 @@ mod imp {
             }
             let handle = GetClipboardData(CF_UNICODETEXT);
             let result = if !handle.is_null() {
+                let max_u16 = (GlobalSize(handle) / 2).min(65536);
                 let ptr = GlobalLock(handle) as *const u16;
-                if !ptr.is_null() {
+                if !ptr.is_null() && max_u16 > 0 {
                     let mut len = 0usize;
-                    while *ptr.add(len) != 0 && len < 65536 {
+                    while len < max_u16 && *ptr.add(len) != 0 {
                         len += 1;
                     }
                     let slice = std::slice::from_raw_parts(ptr, len);
@@ -896,6 +909,9 @@ mod imp {
                     GlobalUnlock(handle);
                     Some(text)
                 } else {
+                    if !ptr.is_null() {
+                        GlobalUnlock(handle);
+                    }
                     None
                 }
             } else {
@@ -1712,7 +1728,8 @@ mod imp {
 #[cfg(windows)]
 #[allow(unused_imports)]
 pub use imp::{
-    battery_status, capture_fullscreen_png, clipboard_get_text, clipboard_set_files,
+    are_popups_suppressed, battery_status, capture_fullscreen_png, clipboard_get_text,
+    clipboard_set_files,
     clipboard_set_text, enumerate_monitors, is_autostart_enabled, is_fullscreen_app_active,
     is_public_firewall_allowed, is_top_edge_covered, local_time, lock_workstation, memory_metrics,
     monitor_dpi_scale, pick_open_files, pick_save_file, ping_host, query_privacy_usage,
@@ -1722,6 +1739,10 @@ pub use imp::{
     suppress_osd_hwnd, sync_autostart_entry, trim_working_set, wide,
 };
 
+#[cfg(not(windows))]
+pub fn are_popups_suppressed() -> bool {
+    false
+}
 #[cfg(not(windows))]
 pub fn memory_metrics() -> MemoryMetrics {
     MemoryMetrics::default()

@@ -2,7 +2,7 @@ Unicode true
 !include "MUI2.nsh"
 
 Name "Luna Land"
-OutFile "..\target\release\Luna-Land-0.5.0-x64-Setup.exe"
+OutFile "..\target\release\Luna-Land-0.5.1-x64-Setup.exe"
 InstallDir "$LOCALAPPDATA\Programs\Luna Land"
 InstallDirRegKey HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\LunaLand" "InstallLocation"
 RequestExecutionLevel user
@@ -26,13 +26,22 @@ SetCompressor /SOLID lzma
 !insertmacro MUI_LANGUAGE "Indonesian"
 
 Section "Install"
+  ; Ask running Luna Land to exit cleanly first (cleans tray icon & Wi-Fi Direct AP)
+  FindWindow $0 "LunareDynamicIslandClass" "Luna Land · Island"
+  IntCmp $0 0 +2
+    SendMessage $0 0x0010 0 0 /TIMEOUT=800
+  FindWindow $0 "LunareNativeDesktopAppClass" ""
+  IntCmp $0 0 +2
+    SendMessage $0 0x0010 0 0 /TIMEOUT=500
+  Sleep 250
+
   nsExec::ExecToStack 'taskkill /F /IM "Luna Land.exe"'
   Pop $0
   Pop $1
   nsExec::ExecToStack 'taskkill /F /IM "Lunare Dynamic Island.exe"'
   Pop $0
   Pop $1
-  Sleep 300
+  Sleep 350
 
   DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "LunareDynamicIsland"
   DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "ReyLand"
@@ -56,19 +65,31 @@ Section "Install"
 
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\LunaLand" "DisplayName" "Luna Land"
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\LunaLand" "InstallLocation" "$INSTDIR"
-  WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\LunaLand" "DisplayVersion" "0.5.0"
+  WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\LunaLand" "DisplayVersion" "0.5.1"
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\LunaLand" "Publisher" "Lunare"
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\LunaLand" "DisplayIcon" "$INSTDIR\luna-land.ico"
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\LunaLand" "UninstallString" '"$INSTDIR\Uninstall.exe"'
+  WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\LunaLand" "QuietUninstallString" '"$INSTDIR\Uninstall.exe" /S'
+  WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\LunaLand" "URLInfoAbout" "https://lunare.web.id/luna-land"
+  WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\LunaLand" "HelpLink" "https://github.com/fibzzyy/luna-land/issues"
+  WriteRegDWORD HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\LunaLand" "EstimatedSize" 4320
   WriteRegDWORD HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\LunaLand" "NoModify" 1
   WriteRegDWORD HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\LunaLand" "NoRepair" 1
+
+  ; Relaunch cleanly when installed/updated silently via /S
+  IfSilent 0 +2
+    Exec '"$INSTDIR\Luna Land.exe" --background --relaunch'
 SectionEnd
 
 Section "Uninstall"
+  FindWindow $0 "LunareDynamicIslandClass" "Luna Land · Island"
+  IntCmp $0 0 +2
+    SendMessage $0 0x0010 0 0 /TIMEOUT=800
+  Sleep 250
   nsExec::ExecToStack 'taskkill /F /IM "Luna Land.exe"'
   Pop $0
   Pop $1
-  Sleep 300
+  Sleep 350
 
   DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "LunaLand"
   DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run" "LunaLand"

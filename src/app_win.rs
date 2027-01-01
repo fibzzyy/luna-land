@@ -28,7 +28,7 @@ static GEIST_BOLD: &[u8] = include_bytes!("assets/Geist-SemiBold.ttf");
 static LUNARE_MARK_BLACK: &[u8] = include_bytes!("assets/lunare-mark-black.png");
 
 const APP_W: f32 = 880.0;
-const APP_H: f32 = 604.0;
+const APP_H: f32 = 668.0;
 const SIDEBAR_W: f32 = 216.0;
 
 const C_SIDEBAR: (u8, u8, u8, u8) = (238, 238, 233, 255);
@@ -72,8 +72,10 @@ enum AppAction {
     ToggleAutoLyrics,
     ToggleLyricsTranslate,
     ToggleLyricKaraoke,
+    ToggleClockIdle,
     ToggleClockDate,
     ToggleDownloadsPill,
+    ToggleMirrorPcNotifs,
     ToggleAutoPeek,
     ToggleHudOsd,
     ToggleFullscreenHide,
@@ -436,8 +438,8 @@ impl AppRenderer {
             );
         }
 
-        let sy = y + 34.0;
-        let sh = 96.0;
+        let sy = y + 30.0;
+        let sh = 88.0;
         let gap = 14.0;
         let cw = (w - gap) * 0.5;
 
@@ -485,21 +487,21 @@ impl AppRenderer {
                 self.fill_circle(pm, s, px + pill_w - 13.0, my + 15.0, 2.5, (64, 68, 78, 255));
             }
 
-            self.draw_text(pm, s, title, sx + 14.0, sy + 64.0, cw - 52.0, 12.8, true, C_INK, Align::Left);
-            self.draw_text(pm, s, sub, sx + 14.0, sy + 80.5, cw - 52.0, 11.0, false, C_MUTED, Align::Left);
+            self.draw_text(pm, s, title, sx + 14.0, sy + 58.0, cw - 52.0, 12.8, true, C_INK, Align::Left);
+            self.draw_text(pm, s, sub, sx + 14.0, sy + 74.0, cw - 52.0, 11.0, false, C_MUTED, Align::Left);
 
             if selected {
                 let bx = sx + cw - 24.0;
-                let by = sy + 72.0;
+                let by = sy + 66.0;
                 self.fill_circle(pm, s, bx, by, 9.0, C_INK);
                 self.stroke_polyline(pm, s, &[(bx - 3.6, by + 0.2), (bx - 1.0, by + 2.8), (bx + 3.8, by - 2.6)], 1.6, C_CARD);
             }
             hits.push(Hit { x: sx, y: sy, w: cw, h: sh, action: AppAction::SetShape(is_notch) });
         }
 
-        let gy = sy + sh + 9.0;
-        let row_h = 32.0;
-        let rows: [(&str, &str, bool, AppAction); 10] = [
+        let gy = sy + sh + 8.0;
+        let row_h = 30.5;
+        let rows: [(&str, &str, bool, AppAction); 12] = [
             (
                 if en { "Island HUD" } else { "HUD Island" },
                 if en { "Volume, audio device, charger & brightness without Windows popup" } else { "Suara, perangkat audio, charger & kecerahan tanpa popup Windows" },
@@ -525,6 +527,12 @@ impl AppRenderer {
                 AppAction::ToggleLyricKaraoke,
             ),
             (
+                if en { "Show Clock When Idle" } else { "Tampilkan Jam saat Idle" },
+                if en { "Show digital time when no media is playing (off = minimal clean capsule)" } else { "Tampilkan waktu digital saat tidak memutar media (mati = kapsul minimalis)" },
+                vm.config.show_clock_idle,
+                AppAction::ToggleClockIdle,
+            ),
+            (
                 if en { "Show Date in Clock Pill" } else { "Tanggal di Jam Idle" },
                 if en { "Display short day and date next to clock when idle" } else { "Tampilkan hari dan tanggal singkat di samping jam saat idle" },
                 vm.config.clock_show_date,
@@ -535,6 +543,12 @@ impl AppRenderer {
                 if en { "Only shows live active browser downloads (ignores stale files)" } else { "Hanya tampilkan unduhan browser yang sedang aktif berjalan" },
                 vm.config.show_downloads_pill,
                 AppAction::ToggleDownloadsPill,
+            ),
+            (
+                if en { "PC App Notifications" } else { "Notifikasi Aplikasi PC" },
+                if en { "Mirror Discord, WhatsApp, Telegram & Windows notifications into Island" } else { "Tampilkan notif Discord, WhatsApp, Telegram & aplikasi PC di Island" },
+                vm.config.mirror_pc_notifications,
+                AppAction::ToggleMirrorPcNotifs,
             ),
             (
                 if en { "Auto-Shrink on Maximized" } else { "Mengecil Otomatis" },
@@ -574,25 +588,25 @@ impl AppRenderer {
             if i > 0 {
                 self.fill_rect(pm, s, x + 16.0, ry, w - 32.0, 1.0, C_DIVIDER);
             }
-            self.draw_text(pm, s, title, x + 16.0, ry + 12.0, w - 84.0, 12.0, true, C_INK, Align::Left);
-            self.draw_text(pm, s, sub, x + 16.0, ry + 25.0, w - 84.0, 10.4, false, C_MUTED, Align::Left);
-            self.draw_toggle(pm, s, x + w - 54.0, ry + 6.5, val);
+            self.draw_text(pm, s, title, x + 16.0, ry + 11.2, w - 84.0, 12.0, true, C_INK, Align::Left);
+            self.draw_text(pm, s, sub, x + 16.0, ry + 23.8, w - 84.0, 10.4, false, C_MUTED, Align::Left);
+            self.draw_toggle(pm, s, x + w - 54.0, ry + 5.2, val);
             hits.push(Hit { x, y: ry, w, h: row_h, action: act });
         }
 
-        let fy = gy + gh + 9.0;
-        let fh = 124.0;
+        let fy = gy + gh + 8.0;
+        let fh = 117.0;
         self.fill_rounded(pm, s, x, fy, w, fh, 12.0, C_CARD);
         self.stroke_rounded(pm, s, x, fy, w, fh, 12.0, 1.0, C_BORDER);
 
-        self.draw_text(pm, s, if en { "Island Theme" } else { "Tema Island" }, x + 16.0, fy + 14.0, 150.0, 12.2, true, C_INK, Align::Left);
-        self.draw_text(pm, s, if en { "4 signature styles · 0 KB RAM" } else { "4 gaya khas · 0 KB RAM" }, x + 16.0, fy + 28.0, 162.0, 10.2, false, C_MUTED, Align::Left);
+        self.draw_text(pm, s, if en { "Island Theme" } else { "Tema Island" }, x + 16.0, fy + 13.0, 150.0, 12.2, true, C_INK, Align::Left);
+        self.draw_text(pm, s, if en { "4 signature styles · 0 KB RAM" } else { "4 gaya khas · 0 KB RAM" }, x + 16.0, fy + 26.5, 162.0, 10.2, false, C_MUTED, Align::Left);
         self.draw_segmented(
             pm,
             s,
             vm,
             x + w - 316.0,
-            fy + 6.5,
+            fy + 5.5,
             300.0,
             28.0,
             &[
@@ -604,28 +618,28 @@ impl AppRenderer {
             hits,
         );
 
-        let f1y = fy + 41.0;
+        let f1y = fy + 39.0;
         self.fill_rect(pm, s, x + 16.0, f1y, w - 32.0, 1.0, C_DIVIDER);
-        self.draw_text(pm, s, if en { "Display Monitor" } else { "Layar Tampilan" }, x + 16.0, f1y + 14.0, 260.0, 12.2, true, C_INK, Align::Left);
-        self.draw_text(pm, s, if en { "Multi-monitor placement · Voice Type: Alt+Shift+Space" } else { "Posisi multi-monitor · Ketik Suara: Alt+Shift+Space" }, x + 16.0, f1y + 28.0, w - 180.0, 10.5, false, C_MUTED, Align::Left);
+        self.draw_text(pm, s, if en { "Display Monitor" } else { "Layar Tampilan" }, x + 16.0, f1y + 13.0, 260.0, 12.2, true, C_INK, Align::Left);
+        self.draw_text(pm, s, if en { "Multi-monitor placement · Voice Type: Alt+Shift+Space" } else { "Posisi multi-monitor · Ketik Suara: Alt+Shift+Space" }, x + 16.0, f1y + 26.5, w - 180.0, 10.5, false, C_MUTED, Align::Left);
         let mon_lbl = match vm.config.monitor_mode.as_str() {
             "cursor" => if en { "Follow Cursor".into() } else { "Ikuti Kursor".into() },
             "primary" => if en { "Primary".into() } else { "Utama".into() },
             n => format!("Monitor {n}"),
         };
-        self.draw_secondary_btn(pm, s, vm, x + w - 144.0, f1y + 6.5, 128.0, 28.0, &mon_lbl, false, AppAction::CycleMonitorMode, hits);
+        self.draw_secondary_btn(pm, s, vm, x + w - 144.0, f1y + 5.5, 128.0, 28.0, &mon_lbl, false, AppAction::CycleMonitorMode, hits);
 
-        let f2y = fy + 82.0;
+        let f2y = fy + 78.0;
         self.fill_rect(pm, s, x + 16.0, f2y, w - 32.0, 1.0, C_DIVIDER);
-        self.draw_text(pm, s, if en { "Focus Duration" } else { "Durasi Fokus" }, x + 16.0, f2y + 14.0, 260.0, 12.2, true, C_INK, Align::Left);
-        self.draw_text(pm, s, if en { "Pomodoro timer in Dynamic Island" } else { "Timer Pomodoro di Dynamic Island" }, x + 16.0, f2y + 28.0, 280.0, 10.5, false, C_MUTED, Align::Left);
+        self.draw_text(pm, s, if en { "Focus Duration" } else { "Durasi Fokus" }, x + 16.0, f2y + 13.0, 260.0, 12.2, true, C_INK, Align::Left);
+        self.draw_text(pm, s, if en { "Pomodoro timer in Dynamic Island" } else { "Timer Pomodoro di Dynamic Island" }, x + 16.0, f2y + 26.5, 280.0, 10.5, false, C_MUTED, Align::Left);
 
         self.draw_segmented(
             pm,
             s,
             vm,
             x + w - 236.0,
-            f2y + 6.5,
+            f2y + 5.5,
             220.0,
             28.0,
             &[
@@ -909,7 +923,7 @@ impl AppRenderer {
 
         let show_clear_notes = vm.transfer_pane == 1 && !vm.notes.is_empty();
         let seg_w = if vm.transfer_pane == 0 {
-            rw_in - 96.0
+            rw_in - 108.0
         } else if show_clear_notes {
             rw_in - 90.0
         } else {
@@ -950,9 +964,9 @@ impl AppRenderer {
                 pm,
                 s,
                 vm,
-                rx_in + rw_in - 96.0,
+                rx_in + rw_in - 100.0,
                 by + pad,
-                96.0,
+                100.0,
                 30.0,
                 if en { "+ Save File" } else { "+ Simpan File" },
                 false,
@@ -991,7 +1005,8 @@ impl AppRenderer {
             } else {
                 let row_h = 54.0;
                 let max_rows = (list_h / row_h).floor().max(1.0) as usize;
-                let skip = (vm.scroll_y / row_h).max(0.0) as usize;
+                let max_skip = vm.files.len().saturating_sub(max_rows);
+                let skip = ((vm.scroll_y / row_h).max(0.0) as usize).min(max_skip);
                 for (i, (id, name, bytes, incoming, shared)) in vm.files.iter().skip(skip).take(max_rows).enumerate() {
                     let ry = list_y + i as f32 * row_h;
                     if i > 0 {
@@ -1883,7 +1898,8 @@ mod host {
     use super::*;
     use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
     use windows_sys::Win32::Graphics::Gdi::{
-        BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BeginPaint, DIB_RGB_COLORS, EndPaint, InvalidateRect,
+        BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BeginPaint, DIB_RGB_COLORS, EndPaint,
+        GetMonitorInfoW, InvalidateRect, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
         PAINTSTRUCT, SRCCOPY, StretchDIBits,
     };
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -1894,7 +1910,8 @@ mod host {
         AdjustWindowRectEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
         GWLP_USERDATA, GetClientRect, GetMessageW, GetSystemMetrics, GetWindowLongPtrW, IDC_ARROW,
         IDC_HAND, IsIconic, KillTimer, LoadCursorW, LoadIconW, MSG, PostMessageW, PostQuitMessage,
-        RegisterClassExW, SM_CXSCREEN, SM_CYSCREEN, SW_RESTORE, SW_SHOW, SetCursor,
+        RegisterClassExW, SM_CXSCREEN, SM_CYSCREEN, SW_RESTORE, SW_SHOW, SWP_NOACTIVATE,
+        SWP_NOZORDER, SetCursor,
         SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow,
         TranslateMessage, WM_APP, WM_CHAR, WM_CLOSE, WM_DESTROY, WM_DPICHANGED, WM_DROPFILES,
         WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL,
@@ -1915,6 +1932,8 @@ mod host {
         renderer: AppRenderer,
         hits: Vec<Hit>,
         dpi: f32,
+        bgra_buf: Vec<u8>,
+        last_hovered_hit: Option<usize>,
         bg_tx: Sender<BgMsg>,
         bg_rx: Receiver<BgMsg>,
         toast_ticks: u8,
@@ -1993,6 +2012,8 @@ mod host {
             renderer: AppRenderer::new(),
             hits: Vec::with_capacity(64),
             dpi: 1.0,
+            bgra_buf: Vec::new(),
+            last_hovered_hit: None,
             bg_tx,
             bg_rx,
             toast_ticks: 0,
@@ -2046,7 +2067,29 @@ mod host {
             }
             let dpi = GetDpiForWindow(hwnd);
             if dpi > 0 {
-                st.dpi = dpi as f32 / 96.0;
+                let mut eff_dpi = (dpi as f32 / 96.0).clamp(0.75, 4.0);
+                let mut work = RECT {
+                    left: 0,
+                    top: 0,
+                    right: GetSystemMetrics(SM_CXSCREEN),
+                    bottom: GetSystemMetrics(SM_CYSCREEN),
+                };
+                let hmon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+                if !hmon.is_null() {
+                    let mut mi: MONITORINFO = std::mem::zeroed();
+                    mi.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+                    if GetMonitorInfoW(hmon, &mut mi) != 0 {
+                        work = mi.rcWork;
+                    }
+                }
+                let mut chrome = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+                AdjustWindowRectEx(&mut chrome, style, 0, 0);
+                let chrome_w = (chrome.right - chrome.left).max(0) as f32;
+                let chrome_h = (chrome.bottom - chrome.top).max(0) as f32;
+                let max_w = ((work.right - work.left) as f32 - chrome_w - 16.0).max(320.0);
+                let max_h = ((work.bottom - work.top) as f32 - chrome_h - 16.0).max(240.0);
+                eff_dpi = eff_dpi.min(max_w / APP_W).min(max_h / APP_H).max(0.75);
+                st.dpi = eff_dpi;
                 let mut rc2 = RECT {
                     left: 0,
                     top: 0,
@@ -2056,9 +2099,9 @@ mod host {
                 AdjustWindowRectEx(&mut rc2, style, 0, 0);
                 let rw = rc2.right - rc2.left;
                 let rh = rc2.bottom - rc2.top;
-                let cx = (GetSystemMetrics(SM_CXSCREEN) - rw) / 2;
-                let cy = (GetSystemMetrics(SM_CYSCREEN) - rh) / 2;
-                SetWindowPos(hwnd, std::ptr::null_mut(), cx.max(10), cy.max(10), rw, rh, 0);
+                let cx = work.left + ((work.right - work.left) - rw) / 2;
+                let cy = work.top + ((work.bottom - work.top) - rh) / 2;
+                SetWindowPos(hwnd, std::ptr::null_mut(), cx.max(work.left + 8), cy.max(work.top + 8), rw, rh, 0);
             }
             st.hwnd = hwnd;
             OPEN_HWND.store(hwnd as isize, Ordering::SeqCst);
@@ -2233,12 +2276,23 @@ mod host {
                     self.vm.config.lyric_karaoke = !self.vm.config.lyric_karaoke;
                     self.save_cfg();
                 }
+                AppAction::ToggleClockIdle => {
+                    self.vm.config.show_clock_idle = !self.vm.config.show_clock_idle;
+                    self.save_cfg();
+                }
                 AppAction::ToggleClockDate => {
                     self.vm.config.clock_show_date = !self.vm.config.clock_show_date;
+                    if self.vm.config.clock_show_date {
+                        self.vm.config.show_clock_idle = true;
+                    }
                     self.save_cfg();
                 }
                 AppAction::ToggleDownloadsPill => {
                     self.vm.config.show_downloads_pill = !self.vm.config.show_downloads_pill;
+                    self.save_cfg();
+                }
+                AppAction::ToggleMirrorPcNotifs => {
+                    self.vm.config.mirror_pc_notifications = !self.vm.config.mirror_pc_notifications;
                     self.save_cfg();
                 }
                 AppAction::ToggleAutoPeek => {
@@ -2600,8 +2654,8 @@ mod host {
                     let pm = st.renderer.render(&st.vm, px_w as f32 / st.dpi, px_h as f32 / st.dpi, st.dpi, &mut st.hits);
 
                     let src = pm.data();
-                    let mut bgra = vec![0u8; src.len()];
-                    for (d, s_px) in bgra.chunks_exact_mut(4).zip(src.chunks_exact(4)) {
+                    st.bgra_buf.resize(src.len(), 0);
+                    for (d, s_px) in st.bgra_buf.chunks_exact_mut(4).zip(src.chunks_exact(4)) {
                         d[0] = s_px[2];
                         d[1] = s_px[1];
                         d[2] = s_px[0];
@@ -2623,7 +2677,7 @@ mod host {
                         },
                         bmiColors: [std::mem::zeroed()],
                     };
-                    StretchDIBits(hdc, 0, 0, px_w, px_h, 0, 0, pm.width() as i32, pm.height() as i32, bgra.as_ptr() as *const _, &bmi, DIB_RGB_COLORS, SRCCOPY);
+                    StretchDIBits(hdc, 0, 0, px_w, px_h, 0, 0, pm.width() as i32, pm.height() as i32, st.bgra_buf.as_ptr() as *const _, &bmi, DIB_RGB_COLORS, SRCCOPY);
                     EndPaint(hwnd, &ps);
                 }
                 return 0;
@@ -2651,7 +2705,14 @@ mod host {
                     }
                 }
                 st.vm.hover = Some((lx, ly));
-                unsafe { InvalidateRect(hwnd, std::ptr::null(), 0) };
+                let cur_hit = st
+                    .hits
+                    .iter()
+                    .rposition(|h| lx >= h.x && lx <= h.x + h.w && ly >= h.y && ly <= h.y + h.h);
+                if cur_hit != st.last_hovered_hit {
+                    st.last_hovered_hit = cur_hit;
+                    unsafe { InvalidateRect(hwnd, std::ptr::null(), 0) };
+                }
                 return 0;
             }
             WM_LBUTTONDOWN => {
@@ -2823,9 +2884,44 @@ mod host {
             }
             WM_DPICHANGED => {
                 let d = (wparam & 0xFFFF) as f32;
-                if d > 0.0 {
-                    st.dpi = d / 96.0;
-                    unsafe { InvalidateRect(hwnd, std::ptr::null(), 0) };
+                if d >= 72.0 {
+                    let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
+                    let mut eff_dpi = (d / 96.0).clamp(0.75, 4.0);
+                    unsafe {
+                        let hmon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+                        if !hmon.is_null() {
+                            let mut mi: MONITORINFO = std::mem::zeroed();
+                            mi.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+                            if GetMonitorInfoW(hmon, &mut mi) != 0 {
+                                let work = mi.rcWork;
+                                let mut chrome = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+                                AdjustWindowRectEx(&mut chrome, style, 0, 0);
+                                let cw = (chrome.right - chrome.left).max(0) as f32;
+                                let ch = (chrome.bottom - chrome.top).max(0) as f32;
+                                let max_w = ((work.right - work.left) as f32 - cw - 16.0).max(320.0);
+                                let max_h = ((work.bottom - work.top) as f32 - ch - 16.0).max(240.0);
+                                eff_dpi = eff_dpi.min(max_w / APP_W).min(max_h / APP_H).max(0.75);
+                            }
+                        }
+                        st.dpi = eff_dpi;
+                        let mut rc2 = RECT {
+                            left: 0,
+                            top: 0,
+                            right: (APP_W * st.dpi).round() as i32,
+                            bottom: (APP_H * st.dpi).round() as i32,
+                        };
+                        AdjustWindowRectEx(&mut rc2, style, 0, 0);
+                        let rw = rc2.right - rc2.left;
+                        let rh = rc2.bottom - rc2.top;
+                        let (nx, ny) = if lparam != 0 {
+                            let sug = &*(lparam as *const RECT);
+                            (sug.left, sug.top)
+                        } else {
+                            (20, 20)
+                        };
+                        SetWindowPos(hwnd, std::ptr::null_mut(), nx, ny, rw, rh, SWP_NOZORDER | SWP_NOACTIVATE);
+                        InvalidateRect(hwnd, std::ptr::null(), 0);
+                    }
                 }
                 return 0;
             }

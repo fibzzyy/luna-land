@@ -294,13 +294,17 @@ pub fn clean_track_query(raw: &str) -> String {
         "with lyrics",
         "full version",
         "music video",
+        "官方",
+        "歌词版",
+        "动态歌词",
+        "完整版",
         "feat.",
         "feat ",
         "ft.",
         "ft ",
         "prod.",
     ];
-    for (open, close) in [('(', ')'), ('[', ']'), ('【', '】')] {
+    for (open, close) in [('(', ')'), ('[', ']'), ('【', '】'), ('（', '）')] {
         let mut cursor = 0usize;
         while cursor < s.len() {
             let Some(rel_a) = s[cursor..].find(open) else {
@@ -336,23 +340,65 @@ pub fn clean_track_query(raw: &str) -> String {
     s.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+fn is_cjk_char(ch: char) -> bool {
+    let cp = ch as u32;
+    matches!(
+        cp,
+        0x3040..=0x30FF | 0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xAC00..=0xD7AF | 0xF900..=0xFAFF
+    )
+}
+
+fn flush_cjk_run(run: &mut Vec<char>, out: &mut Vec<String>, all_tokens: &mut Vec<String>) {
+    if run.is_empty() {
+        return;
+    }
+    for &c in run.iter() {
+        let s = c.to_string();
+        out.push(s.clone());
+        all_tokens.push(s);
+    }
+    if run.len() >= 2 {
+        for win in run.windows(2) {
+            let bg: String = win.iter().collect();
+            out.push(bg.clone());
+            all_tokens.push(bg);
+        }
+    }
+    run.clear();
+}
+
 fn norm_tokens(text: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut all_tokens = Vec::new();
     let mut cur = String::new();
+    let mut cjk_run: Vec<char> = Vec::new();
     for ch in text.chars() {
-        if ch.is_alphanumeric() {
+        if is_cjk_char(ch) {
+            if !cur.is_empty() {
+                let tok = std::mem::take(&mut cur);
+                if tok.len() >= 2 || !tok.is_ascii() {
+                    out.push(tok.clone());
+                }
+                all_tokens.push(tok);
+            }
+            cjk_run.push(ch);
+        } else if ch.is_alphanumeric() {
+            flush_cjk_run(&mut cjk_run, &mut out, &mut all_tokens);
             for lc in ch.to_lowercase() {
                 cur.push(lc);
             }
-        } else if !cur.is_empty() {
-            let tok = std::mem::take(&mut cur);
-            if tok.len() >= 2 || !tok.is_ascii() {
-                out.push(tok.clone());
+        } else {
+            flush_cjk_run(&mut cjk_run, &mut out, &mut all_tokens);
+            if !cur.is_empty() {
+                let tok = std::mem::take(&mut cur);
+                if tok.len() >= 2 || !tok.is_ascii() {
+                    out.push(tok.clone());
+                }
+                all_tokens.push(tok);
             }
-            all_tokens.push(tok);
         }
     }
+    flush_cjk_run(&mut cjk_run, &mut out, &mut all_tokens);
     if !cur.is_empty() {
         if cur.len() >= 2 || !cur.is_ascii() {
             out.push(cur.clone());
@@ -367,14 +413,75 @@ fn norm_tokens(text: &str) -> Vec<String> {
     }
 }
 
+fn multiset_matches(a: &[String], b: &[String]) -> usize {
+    let mut used = vec![false; b.len()];
+    let mut hits = 0usize;
+    for tok in a {
+        if let Some(pos) = b.iter().enumerate().position(|(i, bt)| !used[i] && bt == tok) {
+            used[pos] = true;
+            hits += 1;
+        }
+    }
+    hits
+}
+
 fn token_overlap_ratio(needle: &str, haystack: &str) -> f64 {
     let a = norm_tokens(needle);
     let b = norm_tokens(haystack);
     if a.is_empty() || b.is_empty() {
         return 0.0;
     }
-    let hits = a.iter().filter(|tok| b.contains(tok)).count();
+    let hits = multiset_matches(&a, &b);
     hits as f64 / a.len() as f64
+}
+
+fn title_f1_similarity(want: &str, cand: &str) -> (f64, f64, usize, usize) {
+    let a = norm_tokens(want);
+    let b = norm_tokens(cand);
+    if a.is_empty() || b.is_empty() {
+        return (0.0, 0.0, a.len(), b.len());
+    }
+    let hits = multiset_matches(&a, &b);
+    let fwd = hits as f64 / a.len() as f64;
+    let f1 = (2 * hits) as f64 / (a.len() + b.len()) as f64;
+    (fwd, f1, a.len(), b.len())
+}
+
+fn artist_similarity(want_artist: &str, item_artist: &str) -> f64 {
+    let a = norm_tokens(want_artist);
+    let b = norm_tokens(item_artist);
+    if a.is_empty() || b.is_empty() {
+        return 0.0;
+    }
+    let hits = multiset_matches(&a, &b);
+    let fwd = hits as f64 / a.len() as f64;
+    let rev = hits as f64 / b.len() as f64;
+    // Allow multi-artist collab tags ("Lady Gaga, Bruno Mars" vs "Lady Gaga") while preventing single-letter noise
+    if b.len() == 1 && b[0].len() < 3 && a.len() > 1 {
+        fwd
+    } else {
+        fwd.max(rev * 0.92)
+    }
+}
+
+fn is_non_music_video_title(raw_title: &str) -> bool {
+    let low = raw_title.to_ascii_lowercase();
+    const NON_MUSIC: &[&str] = &[
+        "tutorial",
+        "gameplay",
+        "walkthrough",
+        "playthrough",
+        "unboxing",
+        "full movie",
+        "full episode",
+        "podcast",
+        "webinar",
+        "kuliah",
+        "belajar coding",
+        "highlights",
+        "press conference",
+    ];
+    NON_MUSIC.iter().any(|kw| contains_word_phrase(&low, kw))
 }
 
 fn contains_word_phrase(haystack_lower: &str, phrase: &str) -> bool {
@@ -388,7 +495,7 @@ fn contains_word_phrase(haystack_lower: &str, phrase: &str) -> bool {
         if left_ok && right_ok {
             return true;
         }
-        start = abs + 1;
+        start = abs + phrase.chars().next().map_or(1, char::len_utf8);
     }
     false
 }
@@ -521,14 +628,20 @@ fn apply_cross_source_consensus_and_dedup(candidates: &mut Vec<LyricCandidate>) 
 
     let mut deduped: Vec<LyricCandidate> = Vec::new();
     for cand in candidates.drain(..) {
-        let dup = deduped
-            .iter()
-            .any(|existing| existing.lrc.trim() == cand.lrc.trim() || lyrics_timing_match(&existing.lrc, &cand.lrc, 0.6));
-        if !dup {
-            deduped.push(cand);
-            if deduped.len() >= 5 {
-                break;
+        let cand_is_yrc = cand.lrc.contains("](");
+        if let Some(pos) = deduped.iter().position(|existing| {
+            existing.lrc.trim() == cand.lrc.trim()
+                || lyrics_timing_match(&existing.lrc, &cand.lrc, 0.6)
+        }) {
+            // Upgrade plain line-synced LRC to word-synced NetEase YRC when timing matches
+            if cand_is_yrc && !deduped[pos].lrc.contains("](") && (cand.score - deduped[pos].score) <= 2.5 {
+                deduped[pos] = cand;
             }
+            continue;
+        }
+        deduped.push(cand);
+        if deduped.len() >= 5 {
+            break;
         }
     }
     deduped
@@ -587,20 +700,32 @@ fn score_lrclib_candidate(
         return None;
     }
 
-    let title_sim = token_overlap_ratio(want_title, item_track)
-        .max(token_overlap_ratio(item_track, want_title));
+    let (title_fwd, title_sim, want_tok_len, cand_tok_len) = title_f1_similarity(want_title, item_track);
     let artist_sim = if want_artist.is_empty() {
         0.5
     } else {
-        token_overlap_ratio(want_artist, item_artist)
-            .max(token_overlap_ratio(item_artist, want_artist))
+        artist_similarity(want_artist, item_artist)
     };
 
-    // Always require real title overlap so a completely different song by the same artist is never shown
-    if title_sim < 0.25 {
+    // Guard against 1-word song titles ("Aku", "Stay", "Hujan") hijacking multi-word titles
+    if cand_tok_len == 1 && want_tok_len >= 3 && artist_sim < 0.6 {
         return None;
     }
-    if !want_artist.is_empty() && title_sim < 0.6 && artist_sim < 0.35 {
+    // Require real symmetric title similarity (never asymmetric .max() where 1 shared word = 1.0)
+    if title_sim < 0.48 || title_fwd < 0.34 {
+        return None;
+    }
+    if want_artist.is_empty() {
+        if title_sim < 0.68 {
+            return None;
+        }
+    } else if artist_sim < 0.34 {
+        // Only tolerate mismatched artist (e.g. record-label YouTube channel) when title + duration match tightly
+        let dur_tight = has_dur && item_dur >= 15.0 && dur_diff <= 6.0;
+        if !(title_sim >= 0.84 && title_fwd >= 0.75 && dur_tight) {
+            return None;
+        }
+    } else if title_sim < 0.62 && artist_sim < 0.5 {
         return None;
     }
 
@@ -743,13 +868,18 @@ fn fetch_netease_candidates(
         if has_dur && s_dur >= 15.0 && (s_dur - duration_sec).abs() > 25.0 {
             continue;
         }
-        let t_sim = token_overlap_ratio(want_title, &s_name).max(token_overlap_ratio(&s_name, want_title));
+        let (t_fwd, t_sim, want_toks, cand_toks) = title_f1_similarity(want_title, &s_name);
         let a_sim = if want_artist.is_empty() {
             0.5
         } else {
-            token_overlap_ratio(want_artist, &s_artist).max(token_overlap_ratio(&s_artist, want_artist))
+            artist_similarity(want_artist, &s_artist)
         };
-        if t_sim < 0.25 || (!want_artist.is_empty() && t_sim < 0.6 && a_sim < 0.35) {
+        if (cand_toks == 1 && want_toks >= 3 && a_sim < 0.6)
+            || t_sim < 0.48
+            || t_fwd < 0.34
+            || (want_artist.is_empty() && t_sim < 0.68)
+            || (!want_artist.is_empty() && a_sim < 0.34 && !(t_sim >= 0.84 && has_dur && s_dur >= 15.0 && (s_dur - duration_sec).abs() <= 6.0))
+        {
             continue;
         }
         let dur_diff = if has_dur && s_dur >= 15.0 { (s_dur - duration_sec).abs() } else { 8.0 };
@@ -843,30 +973,62 @@ pub fn fetch_auto_lyrics_candidates(
     if clean_title.is_empty() && raw_title.is_empty() {
         return Vec::new();
     }
+    if is_non_music_video_title(raw_title) || duration_sec > 960.0 {
+        return Vec::new();
+    }
     let raw_full = format!("{title} {artist} {album}");
     let mut candidates: Vec<LyricCandidate> = Vec::new();
 
-    // Parse "Artist - Title" common in YouTube/browser SMTC titles (including en-dash / em-dash & label channels)
+    // Parse both "Artist - Title" and "Title - Artist" common in YouTube/browser SMTC titles
     let norm_dash_title = clean_title
         .replace(" \u{2013} ", " - ")
         .replace(" \u{2014} ", " - ");
+    let mut alt_pair: Option<(String, String)> = None;
     let (eff_title, eff_artist) = if let Some((lhs, rhs)) = norm_dash_title.split_once(" - ") {
         let lhs = lhs.trim();
         let rhs = rhs.trim();
         let rhs_low = rhs.to_ascii_lowercase();
         let is_version_suffix = rhs_low.contains("remaster")
-            || rhs_low.starts_with("radio edit")
-            || rhs_low.starts_with("single version")
-            || rhs_low.starts_with("album version")
+            || rhs_low.contains("version")
+            || rhs_low.contains("ver.")
+            || rhs_low.contains("remix")
+            || rhs_low.contains("radio edit")
+            || rhs_low.contains("sped up")
+            || rhs_low.contains("slowed")
+            || rhs_low.contains("instrumental")
+            || rhs_low.contains("karaoke")
+            || rhs_low.contains("soundtrack")
+            || rhs_low.contains("deluxe")
             || rhs_low.starts_with("from ")
-            || rhs_low == "live"
-            || rhs_low == "acoustic"
+            || rhs_low.starts_with("live")
+            || rhs_low.starts_with("acoustic")
+            || rhs_low.starts_with("ost")
+            || rhs_low.starts_with("demo")
+            || rhs_low.starts_with("part ")
+            || rhs_low.starts_with("pt.")
             || rhs_low == "explicit"
             || rhs_low == "clean";
         if is_version_suffix {
             (lhs.to_string(), clean_artist.clone())
         } else if !lhs.is_empty() && !rhs.is_empty() {
-            (rhs.to_string(), lhs.to_string())
+            // If SMTC artist/channel matches RHS (e.g. "Sial - Mahalini" on channel "Mahalini"), LHS is the song title!
+            let ch_matches_rhs = !clean_artist.is_empty() && artist_similarity(&clean_artist, rhs) >= 0.55;
+            let ch_matches_lhs = !clean_artist.is_empty() && artist_similarity(&clean_artist, lhs) >= 0.55;
+            if ch_matches_rhs && !ch_matches_lhs {
+                alt_pair = Some((rhs.to_string(), lhs.to_string()));
+                (lhs.to_string(), rhs.to_string())
+            } else if ch_matches_lhs && !ch_matches_rhs {
+                alt_pair = Some((lhs.to_string(), rhs.to_string()));
+                (rhs.to_string(), lhs.to_string())
+            } else if !clean_artist.is_empty() {
+                // Keep known SMTC artist when neither side matches it (e.g. Spotify hyphenated title),
+                // while still allowing "Artist - Title" YouTube uploads as alt_pair.
+                alt_pair = Some((rhs.to_string(), lhs.to_string()));
+                (lhs.to_string(), clean_artist.clone())
+            } else {
+                alt_pair = Some((lhs.to_string(), rhs.to_string()));
+                (rhs.to_string(), lhs.to_string())
+            }
         } else {
             (clean_title.clone(), clean_artist.clone())
         }
@@ -931,7 +1093,7 @@ pub fn fetch_auto_lyrics_candidates(
                     let item_artist = item.get("artistName").and_then(|v| v.as_str()).unwrap_or("").to_string();
                     let item_album = item.get("albumName").and_then(|v| v.as_str()).unwrap_or("").to_string();
                     let item_dur = item.get("duration").and_then(|v| v.as_f64()).unwrap_or(0.0);
-                    if let Some(score) = score_lrclib_candidate(
+                    let mut best_score = score_lrclib_candidate(
                         &raw_full,
                         &eff_title,
                         &eff_artist,
@@ -943,7 +1105,25 @@ pub fn fetch_auto_lyrics_candidates(
                         item_dur,
                         synced,
                         idx,
-                    ) {
+                    );
+                    if let Some((ref alt_t, ref alt_a)) = alt_pair {
+                        if let Some(s_alt) = score_lrclib_candidate(
+                            &raw_full,
+                            alt_t,
+                            alt_a,
+                            clean_album,
+                            duration_sec,
+                            &item_track,
+                            &item_artist,
+                            &item_album,
+                            item_dur,
+                            synced,
+                            idx,
+                        ) {
+                            best_score = Some(best_score.map_or(s_alt, |cur| cur.min(s_alt)));
+                        }
+                    }
+                    if let Some(score) = best_score {
                         candidates.push(LyricCandidate {
                             source: "LRCLIB".into(),
                             track_name: item_track,
@@ -978,7 +1158,12 @@ pub fn fetch_auto_lyrics_candidates(
         || candidates.first().is_some_and(|c| c.score > 2.0)
         || !raw_full.is_ascii();
     if need_netease {
-        let ne = fetch_netease_candidates(&raw_full, &eff_title, &eff_artist, clean_album, duration_sec);
+        let mut ne = fetch_netease_candidates(&raw_full, &eff_title, &eff_artist, clean_album, duration_sec);
+        if ne.is_empty() {
+            if let Some((ref alt_t, ref alt_a)) = alt_pair {
+                ne = fetch_netease_candidates(&raw_full, alt_t, alt_a, clean_album, duration_sec);
+            }
+        }
         candidates.extend(ne);
     }
 
@@ -1200,10 +1385,22 @@ pub fn download_and_install_update<F: Fn(u8)>(
     });
 
     let bytes = https_get_bytes(asset_url, 120_000, Some(&on_progress))?;
-    if bytes.len() < 64 * 1024 || &bytes[..2] != b"MZ" {
+    let valid_pe = bytes.len() >= 64 * 1024
+        && &bytes[..2] == b"MZ"
+        && bytes
+            .get(0x3C..0x40)
+            .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as usize)
+            .and_then(|off| bytes.get(off..off + 4))
+            == Some(b"PE\0\0");
+    if !valid_pe {
         return Err("Downloaded file is not a valid Windows executable.".into());
     }
-    std::fs::write(&target_file, &bytes).map_err(|e| format!("Failed saving update: {e}"))?;
+    let part_file = target_file.with_extension("exe.part");
+    std::fs::write(&part_file, &bytes).map_err(|e| format!("Failed saving update: {e}"))?;
+    if let Err(e) = std::fs::rename(&part_file, &target_file) {
+        let _ = std::fs::remove_file(&part_file);
+        return Err(format!("Failed finalizing update: {e}"));
+    }
 
     let is_installer = safe_name.to_ascii_lowercase().contains("setup");
     if is_installer {
@@ -1988,6 +2185,75 @@ mod tests {
         let ranked = apply_cross_source_consensus_and_dedup(&mut cands);
         assert_eq!(ranked.len(), 2, "near-identical MV and studio pairs must collapse into 2 distinct timing clusters");
         assert!(ranked[0].lrc.contains("02:58.1"), "studio consensus candidate must rank #1");
+    }
+
+    #[test]
+    fn rejects_single_word_wrong_song_hijack_and_non_music() {
+        let dummy_lrc = "[00:12.00] Baris satu\n[00:18.00] Baris dua\n[00:24.00] Baris tiga\n[01:55.00] Baris empat";
+        // "Aku" by another artist MUST NOT hijack "Aku Milikmu Malam Ini" by Pongki Barata
+        let hijack = score_lrclib_candidate(
+            "Aku Milikmu Malam Ini Pongki Barata",
+            "Aku Milikmu Malam Ini",
+            "Pongki Barata",
+            "",
+            215.0,
+            "Aku",
+            "Utopia",
+            "Indah",
+            212.0,
+            dummy_lrc,
+            0,
+        );
+        assert!(hijack.is_none(), "1-word unrelated song must never hijack multi-word title");
+
+        // Different artist with weak title overlap must also be rejected
+        let wrong_artist = score_lrclib_candidate(
+            "Hujan Di Bulan Juni Efek Rumah Kaca",
+            "Hujan Di Bulan Juni",
+            "Efek Rumah Kaca",
+            "",
+            240.0,
+            "Hujan",
+            "Utopia",
+            "",
+            235.0,
+            dummy_lrc,
+            0,
+        );
+        assert!(wrong_artist.is_none(), "wrong artist 1-word song must be rejected");
+
+        // Legitimate match (including record-label YouTube channel with exact title + tight duration) must succeed
+        let legit_label = score_lrclib_candidate(
+            "Penjaga Hati HITS Records",
+            "Penjaga Hati",
+            "HITS Records",
+            "",
+            260.0,
+            "penjaga hati",
+            "Nadhif Basalamah",
+            "penjaga hati",
+            260.4,
+            dummy_lrc,
+            0,
+        );
+        assert!(legit_label.is_some(), "exact title + tight duration on record-label channel must pass");
+
+        assert!(is_non_music_video_title("Tutorial Belajar Coding Rust Dari Nol"));
+        assert!(!is_non_music_video_title("Mahalini - Sial (Official Music Video)"));
+
+        // Repeated-word multiset check: "Bye Bye Bye" must NOT score 1.0 against "Bye"
+        let (fwd, f1, _, _) = title_f1_similarity("Bye Bye Bye", "Bye");
+        assert!(fwd < 0.4 && f1 < 0.6, "repeated words must use multiset intersection: fwd={fwd}, f1={f1}");
+
+        // CJK unspaced tokenization check: "夜曲" vs "夜曲版" should match cleanly, while different artists with same surname shouldn't
+        let (_, cjk_f1, _, _) = title_f1_similarity("夜曲", "夜曲版");
+        assert!(cjk_f1 >= 0.65, "CJK unspaced title overlap should be high: {cjk_f1}");
+        assert!(artist_similarity("周深", "周杰伦") < 0.34, "shared CJK surname alone must not match different artists");
+
+        // CJK LRC metadata tags like [ti:夜曲] must never panic on UTF-8 char boundary at byte 7
+        let cjk_lrc = "[ti:夜曲]\n[ar:周杰伦]\n[00:10.00] 一群嗜血的蚂蚁\n[00:15.00] 为你弹奏肖邦的夜曲";
+        let parsed = crate::state::parse_lrc(cjk_lrc);
+        assert_eq!(parsed.len(), 2);
     }
 
     #[cfg(windows)]

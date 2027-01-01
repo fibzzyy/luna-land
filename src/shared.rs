@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 use std::net::{Ipv4Addr, UdpSocket};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU16, Ordering};
+use std::sync::atomic::{AtomicU16, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio::sync::oneshot;
 use uuid::Uuid;
@@ -162,6 +162,7 @@ pub struct App {
     pub config: Mutex<UiConfig>,
     pub last_update: Mutex<Option<UpdateCheckResult>>,
     pub phone_port: AtomicU16,
+    pub phone_gen: AtomicU64,
     pub phone_shutdown: Mutex<Option<oneshot::Sender<()>>>,
     pub direct_ap: Mutex<Option<DirectApHandle>>,
     pub addresses: Vec<Ipv4Addr>,
@@ -180,6 +181,7 @@ pub fn ensure_phone_server_started(app: &Shared) {
     }
     let (port_tx, port_rx) = std::sync::mpsc::channel();
     let (stop_tx, stop_rx) = oneshot::channel::<()>();
+    let my_gen = app.phone_gen.fetch_add(1, Ordering::SeqCst) + 1;
     *guard = Some(stop_tx);
     let app_clone = app.clone();
     std::thread::spawn(move || {
@@ -194,17 +196,32 @@ pub fn ensure_phone_server_started(app: &Shared) {
                     app_clone.phone_port.store(port, Ordering::SeqCst);
                     let _ = port_tx.send(port);
                     let router = crate::phone_router(app_clone.clone());
-                    let _ = axum::serve(listener, router)
-                        .with_graceful_shutdown(async move {
-                            let _ = stop_rx.await;
-                        })
-                        .await;
-                    let _ = app_clone.phone_port.compare_exchange(
-                        port,
-                        0,
-                        Ordering::SeqCst,
-                        Ordering::SeqCst,
+                    let (sd_tx, sd_rx) = oneshot::channel::<()>();
+                    let serve_fut = std::future::IntoFuture::into_future(
+                        axum::serve(listener, router).with_graceful_shutdown(async move {
+                            let _ = sd_rx.await;
+                        }),
                     );
+                    tokio::pin!(serve_fut);
+                    tokio::select! {
+                        _ = &mut serve_fut => {}
+                        _ = stop_rx => {
+                            let _ = sd_tx.send(());
+                            let _ = tokio::time::timeout(
+                                std::time::Duration::from_millis(300),
+                                serve_fut,
+                            )
+                            .await;
+                        }
+                    }
+                    if app_clone.phone_gen.load(Ordering::SeqCst) == my_gen {
+                        let _ = app_clone.phone_port.compare_exchange(
+                            port,
+                            0,
+                            Ordering::SeqCst,
+                            Ordering::SeqCst,
+                        );
+                    }
                 } else {
                     let _ = port_tx.send(0);
                 }

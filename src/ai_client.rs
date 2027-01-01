@@ -116,7 +116,10 @@ fn build_request_spec(
     let key = validate_api_key(api_key)?;
     let model = validate_model_name(prov, custom_model)?;
     let sys = system_prompt(en);
-    let slice_start = history.len().saturating_sub(10);
+    let mut slice_start = history.len().saturating_sub(10);
+    while slice_start < history.len() && !history[slice_start].0 {
+        slice_start += 1;
+    }
     let recent = &history[slice_start..];
 
     if prov == "gemini" {
@@ -130,7 +133,7 @@ fn build_request_spec(
         } else {
             json!({
                 "temperature": 0.4,
-                "maxOutputTokens": 450
+                "maxOutputTokens": 1500
             })
         };
         let contents: Vec<Value> = recent
@@ -245,6 +248,7 @@ fn parse_provider_response(provider: &str, status: u32, raw: &[u8], en: bool) ->
             .map(|parts| {
                 parts
                     .iter()
+                    .filter(|p| p.get("thought").and_then(|b| b.as_bool()) != Some(true))
                     .filter_map(|p| p.get("text").and_then(|t| t.as_str()))
                     .collect::<Vec<_>>()
                     .join("")
@@ -505,7 +509,13 @@ pub fn ask_ai_chat(
     let (host, path, headers, body) =
         build_request_spec(prov, api_key, custom_model, history, en, true)?;
     let (status, raw) = https_post_json(host, &path, &headers, &body)?;
-    parse_provider_response(prov, status, &raw, en).map_err(|e| redact_secret(&e, api_key))
+    let parsed = parse_provider_response(prov, status, &raw, en).map_err(|e| redact_secret(&e, api_key));
+    if prov == "gemini" && status == 400 && parsed.as_ref().is_err_and(|e| e.to_ascii_lowercase().contains("thinking")) {
+        let (h2, p2, hd2, b2) = build_request_spec(prov, api_key, custom_model, history, en, false)?;
+        let (st2, r2) = https_post_json(h2, &p2, &hd2, &b2)?;
+        return parse_provider_response(prov, st2, &r2, en).map_err(|e| redact_secret(&e, api_key));
+    }
+    parsed
 }
 
 #[cfg(not(windows))]
@@ -542,5 +552,22 @@ mod tests {
         let err = br#"{"error":{"message":"API key not valid"}}"#;
         let e = parse_provider_response("gemini", 400, err, false).unwrap_err();
         assert!(e.contains("API key not valid"));
+
+        // Verify Gemini CoT thought parts are excluded
+        let gem_thought = br#"{"candidates":[{"content":{"parts":[{"thought":true,"text":"secret reasoning"},{"text":"Final answer."}]}}]}"#;
+        assert_eq!(parse_provider_response("gemini", 200, gem_thought, true).unwrap(), "Final answer.");
+
+        // Verify Turn #6+ (11 messages) never starts Gemini contents with role == "model"
+        let mut hist = Vec::new();
+        for i in 0..6 {
+            hist.push((true, format!("q{i}")));
+            if i < 5 {
+                hist.push((false, format!("a{i}")));
+            }
+        }
+        assert_eq!(hist.len(), 11);
+        let (_, _, _, body) = build_request_spec("gemini", "AIzaSyTestKey12345678", "", &hist, true, true).unwrap();
+        let v: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(v["contents"][0]["role"].as_str(), Some("user"));
     }
 }

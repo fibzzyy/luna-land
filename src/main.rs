@@ -12,6 +12,7 @@ mod state;
 mod updater;
 mod win_audio;
 mod win_media;
+mod win_notif;
 mod win_system;
 mod win_voice;
 mod win_wifidirect;
@@ -22,7 +23,7 @@ use std::{
     path::PathBuf,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicU16, Ordering},
+        atomic::{AtomicU16, AtomicU64, Ordering},
     },
 };
 
@@ -168,6 +169,16 @@ fn load_app(directory: PathBuf) -> Result<Shared, Box<dyn Error>> {
     };
     let (addresses, preferred) = detect_networks();
     let ui_config = UiConfig::load(&directory);
+    // Clean up any orphan partial uploads from interrupted transfers
+    let known_ids: std::collections::HashSet<String> = files.iter().map(|f| f.id.to_string()).collect();
+    if let Ok(rd) = std::fs::read_dir(directory.join("files")) {
+        for ent in rd.flatten() {
+            let name = ent.file_name().to_string_lossy().into_owned();
+            if !known_ids.contains(&name) {
+                let _ = std::fs::remove_file(ent.path());
+            }
+        }
+    }
     Ok(Arc::new(App {
         directory,
         library: Mutex::new(Library {
@@ -178,6 +189,7 @@ fn load_app(directory: PathBuf) -> Result<Shared, Box<dyn Error>> {
         config: Mutex::new(ui_config),
         last_update: Mutex::new(None),
         phone_port: AtomicU16::new(0),
+        phone_gen: AtomicU64::new(0),
         phone_shutdown: Mutex::new(None),
         direct_ap: Mutex::new(None),
         addresses,
@@ -871,6 +883,19 @@ async fn write_upload(mut file: fs::File, body: Body) -> Result<u64, HttpError> 
     Ok(bytes)
 }
 
+struct UploadCleanupGuard {
+    path: PathBuf,
+    committed: bool,
+}
+
+impl Drop for UploadCleanupGuard {
+    fn drop(&mut self) {
+        if !self.committed {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
 async fn store_file(
     app: &App,
     from: Option<&str>,
@@ -880,38 +905,36 @@ async fn store_file(
     let name = file_name(&request)?;
     let id = Uuid::new_v4();
     let path = app.directory.join("files").join(id.to_string());
+    let mut cleanup = UploadCleanupGuard {
+        path: path.clone(),
+        committed: false,
+    };
     let file = fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .open(&path)
         .await
         .map_err(|_| IO_ERROR)?;
-    let result = async {
-        let bytes = write_upload(file, request.into_body()).await?;
-        let mut library = app.library.lock().unwrap();
-        if from.is_some() && library.pairing.as_deref() != from {
-            return Err(NOT_FOUND);
-        }
-        let shared_with = if share { library.pairing.clone() } else { None };
-        let entry = Entry {
-            id,
-            name,
-            bytes,
-            incoming: from.is_some(),
-            shared_with,
-        };
-        library.files.push(entry.clone());
-        if persist_library(&app.directory, &library.files).is_err() {
-            library.files.pop();
-            return Err(IO_ERROR);
-        }
-        Ok((StatusCode::CREATED, Json(entry)))
+    let bytes = write_upload(file, request.into_body()).await?;
+    let mut library = app.library.lock().unwrap();
+    if from.is_some() && library.pairing.as_deref() != from {
+        return Err(NOT_FOUND);
     }
-    .await;
-    if result.is_err() {
-        let _ = fs::remove_file(path).await;
+    let shared_with = if share { library.pairing.clone() } else { None };
+    let entry = Entry {
+        id,
+        name,
+        bytes,
+        incoming: from.is_some(),
+        shared_with,
+    };
+    library.files.push(entry.clone());
+    if persist_library(&app.directory, &library.files).is_err() {
+        library.files.pop();
+        return Err(IO_ERROR);
     }
-    result
+    cleanup.committed = true;
+    Ok((StatusCode::CREATED, Json(entry)))
 }
 
 async fn share_file(
@@ -989,11 +1012,17 @@ async fn download(
         .oneshot(request)
         .await
         .expect("infallible file service");
+    if !result.status().is_success()
+        && result.status() != StatusCode::PARTIAL_CONTENT
+        && result.status() != StatusCode::NOT_MODIFIED
+    {
+        return Err(NOT_FOUND);
+    }
     let fallback: String = entry
         .name
         .chars()
         .map(|ch| match ch {
-            '"' | '%' => '_',
+            '"' | '%' | '\\' => '_',
             ' '..='~' => ch,
             _ => '_',
         })
@@ -1041,7 +1070,7 @@ fn note(app: &App, key: Option<&str>, text: String) -> Result<StatusCode, HttpEr
         return Err((StatusCode::BAD_REQUEST, "Write a message first."));
     }
     let mut library = app.library.lock().unwrap();
-    if library.pairing.is_none() || (key.is_some() && library.pairing.as_deref() != key) {
+    if key.is_some() && library.pairing.as_deref() != key {
         return Err(NOT_FOUND);
     }
     if library.notes.len() == 30 {

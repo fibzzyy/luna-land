@@ -78,6 +78,8 @@ pub struct UiConfig {
     pub clock_show_date: bool,
     #[serde(alias = "ShowDownloadsPill", default = "default_true")]
     pub show_downloads_pill: bool,
+    #[serde(alias = "MirrorPcNotifications", default = "default_true")]
+    pub mirror_pc_notifications: bool,
     #[serde(alias = "LyricsTranslate", default)]
     pub lyrics_translate: bool,
     #[serde(default = "default_true")]
@@ -167,6 +169,7 @@ impl Default for UiConfig {
             show_clock_idle: true,
             clock_show_date: false,
             show_downloads_pill: true,
+            mirror_pc_notifications: true,
             lyrics_translate: false,
             lyric_karaoke: true,
             lyric_global_offset: 0.0,
@@ -198,10 +201,15 @@ impl UiConfig {
     }
 
     pub fn save(&self, dir: &Path) -> std::io::Result<()> {
+        use std::io::Write;
         std::fs::create_dir_all(dir)?;
         let tmp = dir.join(format!("lunare-ui.{}.next", uuid::Uuid::new_v4().simple()));
         let data = serde_json::to_vec_pretty(self).map_err(std::io::Error::other)?;
-        std::fs::write(&tmp, data)?;
+        {
+            let mut f = std::fs::File::create(&tmp)?;
+            f.write_all(&data)?;
+            let _ = f.sync_data();
+        }
         let dst = dir.join("lunare-ui.json");
         let mut last_err = None;
         for _ in 0..3 {
@@ -231,12 +239,9 @@ impl UiConfig {
         if find_city(&self.city).is_none() {
             self.city = "jakarta".into();
         }
+        // Security: always lock update_repo to the official Luna Land repository
         let repo_trim = self.update_repo.trim();
-        let valid_repo = repo_trim.split('/').count() == 2
-            && repo_trim
-                .split('/')
-                .all(|seg| !seg.is_empty() && seg.len() <= 64 && seg.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.')));
-        if !valid_repo || repo_trim.eq_ignore_ascii_case("fibzzyy/lunare-dynamic-island") {
+        if !repo_trim.eq_ignore_ascii_case(DEFAULT_UPDATE_REPO) {
             self.update_repo = DEFAULT_UPDATE_REPO.into();
         }
         let mm = self.monitor_mode.trim().to_ascii_lowercase();
@@ -583,20 +588,28 @@ pub fn parse_yrc(raw: &str) -> Vec<LyricLine> {
         let (Ok(line_ms), Ok(_line_dur)) = (ms_s.trim().parse::<f64>(), dur_s.trim().parse::<f64>()) else {
             continue;
         };
+        if !line_ms.is_finite() || line_ms < 0.0 {
+            continue;
+        }
         let mut rest = &after_open[close + 1..];
         let mut full_text = String::new();
         let mut words: Vec<LyricWord> = Vec::new();
         let mut char_idx = 0usize;
 
         while let Some(paren_open) = find_next_yrc_tag(rest) {
+            let prefix = &rest[..paren_open];
+            if !prefix.is_empty() {
+                char_idx += prefix.chars().count();
+                full_text.push_str(prefix);
+            }
             let after_p = &rest[paren_open + 1..];
             let Some(paren_close) = after_p.find(')') else {
                 break;
             };
             let meta = &after_p[..paren_close];
             let mut parts = meta.split(',');
-            let w_start = parts.next().and_then(|v| v.trim().parse::<f64>().ok());
-            let w_dur = parts.next().and_then(|v| v.trim().parse::<f64>().ok());
+            let w_start = parts.next().and_then(|v| v.trim().parse::<f64>().ok()).filter(|v| v.is_finite());
+            let w_dur = parts.next().and_then(|v| v.trim().parse::<f64>().ok()).filter(|v| v.is_finite());
             let after_meta = &after_p[paren_close + 1..];
             let next_p = find_next_yrc_tag(after_meta).unwrap_or(after_meta.len());
             let seg = &after_meta[..next_p];
@@ -619,8 +632,16 @@ pub fn parse_yrc(raw: &str) -> Vec<LyricLine> {
             }
         }
 
-        let trimmed = full_text.trim().to_string();
+        let trimmed_start = full_text.trim_start();
+        let lead_chars = full_text[..(full_text.len() - trimmed_start.len())].chars().count();
+        let trimmed = trimmed_start.trim_end().to_string();
         if !trimmed.is_empty() {
+            let max_chars = trimmed.chars().count();
+            for w in &mut words {
+                w.char_start = w.char_start.saturating_sub(lead_chars).min(max_chars);
+                w.char_end = w.char_end.saturating_sub(lead_chars).min(max_chars);
+            }
+            words.retain(|w| w.char_end > w.char_start);
             out.push(LyricLine {
                 seconds: (line_ms / 1000.0).max(0.0),
                 text: trimmed,
@@ -651,8 +672,8 @@ pub fn parse_lrc(raw: &str) -> Vec<LyricLine> {
                 break;
             };
             let tag = after_open[..close].trim();
-            if tag.len() >= 7 && tag[..7].eq_ignore_ascii_case("offset:") {
-                if let Ok(ms) = tag[7..].trim().parse::<f64>() {
+            if let Some(rest_off) = tag.get(..7).filter(|p| p.eq_ignore_ascii_case("offset:")).and_then(|_| tag.get(7..)) {
+                if let Ok(ms) = rest_off.trim().parse::<f64>() {
                     if ms.is_finite() {
                         offset_ms = ms;
                     }

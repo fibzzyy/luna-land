@@ -9,6 +9,7 @@ impl DirectApInfo {
     pub fn wifi_qr_payload(&self) -> String {
         let esc = |s: &str| {
             s.replace('\\', "\\\\")
+                .replace('"', "\\\"")
                 .replace(';', "\\;")
                 .replace(',', "\\,")
                 .replace(':', "\\:")
@@ -39,6 +40,7 @@ mod imp {
 
     pub struct DirectApHandle {
         stop_tx: Mutex<Option<mpsc::Sender<()>>>,
+        done_rx: Mutex<Option<mpsc::Receiver<()>>>,
         pub info: DirectApInfo,
     }
 
@@ -46,11 +48,10 @@ mod imp {
         pub fn start(saved_creds: Option<(String, String)>) -> Result<Self, String> {
             let (ready_tx, ready_rx) = mpsc::channel::<Result<DirectApInfo, String>>();
             let (stop_tx, stop_rx) = mpsc::channel::<()>();
+            let (done_tx, done_rx) = mpsc::channel::<()>();
 
             std::thread::spawn(move || {
-                unsafe {
-                    let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-                }
+                let com_ok = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).is_ok() };
 
                 let attempt = start_publisher(true, saved_creds.as_ref()).or_else(|e1| {
                     if should_abort_without_retry(&e1) {
@@ -65,23 +66,32 @@ mod imp {
                         let gw_ip: Ipv4Addr = info.ip.parse().unwrap_or(Ipv4Addr::new(192, 168, 137, 1));
                         let dhcp_stop = Arc::new(AtomicBool::new(false));
                         let dhcp_stop_bg = dhcp_stop.clone();
-                        std::thread::spawn(move || run_micro_dhcp(gw_ip, dhcp_stop_bg));
+                        let dhcp_handle = std::thread::spawn(move || run_micro_dhcp(gw_ip, dhcp_stop_bg));
                         let _ = ready_tx.send(Ok(info));
                         let _ = stop_rx.recv();
                         dhcp_stop.store(true, Ordering::SeqCst);
                         let _ = publisher.Stop();
+                        if let Ok(mut devs) = devices.lock() {
+                            for d in devs.drain(..) {
+                                let _ = d.Close();
+                            }
+                        }
                         drop(devices);
                         drop(listener);
                         drop(publisher);
+                        let _ = dhcp_handle.join();
                     }
                     Err(err) => {
                         let _ = ready_tx.send(Err(err));
                     }
                 }
 
-                unsafe {
-                    CoUninitialize();
+                if com_ok {
+                    unsafe {
+                        CoUninitialize();
+                    }
                 }
+                let _ = done_tx.send(());
             });
 
             let info = ready_rx
@@ -90,6 +100,7 @@ mod imp {
 
             Ok(Self {
                 stop_tx: Mutex::new(Some(stop_tx)),
+                done_rx: Mutex::new(Some(done_rx)),
                 info,
             })
         }
@@ -97,6 +108,9 @@ mod imp {
         pub fn stop(&self) {
             if let Some(tx) = self.stop_tx.lock().unwrap().take() {
                 let _ = tx.send(());
+            }
+            if let Some(rx) = self.done_rx.lock().unwrap().take() {
+                let _ = rx.recv_timeout(Duration::from_secs(3));
             }
         }
     }

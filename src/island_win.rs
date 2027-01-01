@@ -10,7 +10,7 @@ mod imp {
     use std::time::{Duration, Instant};
 
     use qrcode::QrCode;
-    use windows_sys::Win32::Foundation::{HANDLE, HWND, LPARAM, LRESULT, POINT, SIZE, WPARAM};
+    use windows_sys::Win32::Foundation::{HANDLE, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
     use windows_sys::Win32::Graphics::Gdi::{
         AC_SRC_ALPHA, AC_SRC_OVER, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BLENDFUNCTION,
         CreateCompatibleDC, CreateDIBSection, DIB_RGB_COLORS, DeleteDC, DeleteObject, GetDC,
@@ -29,7 +29,7 @@ mod imp {
         HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent,
     };
     use windows_sys::Win32::UI::HiDpi::{
-        DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
+        DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForWindow, SetProcessDpiAwarenessContext,
     };
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
         GetKeyState, MOD_ALT, MOD_NOREPEAT, MOD_SHIFT, RegisterHotKey, ReleaseCapture, SetCapture,
@@ -43,8 +43,9 @@ mod imp {
         AppendMenuW, CS_DBLCLKS, CallNextHookEx, CreatePopupMenu, CreateWindowExW,
         DEVICE_NOTIFY_WINDOW_HANDLE, DefWindowProcW, DestroyMenu, DestroyWindow, DispatchMessageW,
         EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_SHOW, EVENT_SYSTEM_FOREGROUND, FindWindowW,
-        GWL_EXSTYLE, GWLP_USERDATA, GetCursorPos, GetMessageW, GetWindowLongPtrW,
-        GetWindowLongW, HHOOK, HWND_TOPMOST, IDC_ARROW, IDC_HAND, IsWindowVisible, KBDLLHOOKSTRUCT,
+        GWL_EXSTYLE, GWLP_USERDATA, GetCursorPos, GetForegroundWindow, GetMessageW,
+        GetWindowLongPtrW, GetWindowLongW, GetWindowRect, HHOOK, HWND_TOPMOST, IDC_ARROW, IDC_HAND,
+        IsWindowVisible, KBDLLHOOKSTRUCT,
         KillTimer, LoadCursorW, LoadIconW, MF_CHECKED, MF_SEPARATOR, MF_STRING, MSG,
         PBT_APMPOWERSTATUSCHANGE, PBT_POWERSETTINGCHANGE, PostMessageW, PostQuitMessage,
         RegisterClassExW, RegisterWindowMessageW, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE,
@@ -213,6 +214,7 @@ mod imp {
         VoiceTranscribed(Result<String, String>),
         ConvertDone(Result<crate::file_tools::ConvertResult, String>),
         AiDone(u64, Result<String, String>),
+        PcNotifications(crate::win_notif::PcNotifAccess, Vec<crate::win_notif::PcToastItem>),
     }
 
     struct Host {
@@ -299,6 +301,8 @@ mod imp {
         ai_hotkey_registered: bool,
         ai_req_seq: u64,
         lyric_refetch_count: u8,
+        open_grace_until: Option<Instant>,
+        notif_poll_busy: bool,
     }
 
     pub fn notify_agent_ipc() {
@@ -481,6 +485,8 @@ mod imp {
             ai_hotkey_registered: false,
             ai_req_seq: 0,
             lyric_refetch_count: 0,
+            open_grace_until: None,
+            notif_poll_busy: false,
         });
 
         host.sync_library_from_shared(false);
@@ -877,6 +883,7 @@ mod imp {
             } else {
                 self.cancel_scrub_drag(true);
                 self.vm.pinned = false;
+                self.open_grace_until = None;
                 self.vm.focused_field = None;
                 self.set_keyboard_active(false);
                 self.vm.editing_custom_focus = false;
@@ -949,7 +956,7 @@ mod imp {
                 "system"
             };
             self.push_notification(badge, sender, body, kind);
-            if self.vm.config.silent {
+            if self.vm.config.silent || self.hidden_for_fullscreen {
                 return;
             }
             if self.vm.expanded {
@@ -1647,8 +1654,10 @@ mod imp {
                     || shared_cfg.auto_lyrics != self.vm.config.auto_lyrics
                     || shared_cfg.lyrics_translate != self.vm.config.lyrics_translate
                     || shared_cfg.lyric_karaoke != self.vm.config.lyric_karaoke
+                    || shared_cfg.show_clock_idle != self.vm.config.show_clock_idle
                     || shared_cfg.clock_show_date != self.vm.config.clock_show_date
                     || shared_cfg.show_downloads_pill != self.vm.config.show_downloads_pill
+                    || shared_cfg.mirror_pc_notifications != self.vm.config.mirror_pc_notifications
                     || shared_cfg.focus_minutes != self.vm.config.focus_minutes
                     || shared_cfg.monitor_mode != self.vm.config.monitor_mode
                     || shared_cfg.glass_theme != self.vm.config.glass_theme
@@ -1660,9 +1669,14 @@ mod imp {
                     let lyrics_changed = shared_cfg.auto_lyrics != self.vm.config.auto_lyrics;
                     let tr_changed = shared_cfg.lyrics_translate != self.vm.config.lyrics_translate
                         || shared_cfg.language != self.vm.config.language;
-                    clock_or_dl_changed = shared_cfg.clock_show_date != self.vm.config.clock_show_date
+                    clock_or_dl_changed = shared_cfg.show_clock_idle != self.vm.config.show_clock_idle
+                        || shared_cfg.clock_show_date != self.vm.config.clock_show_date
                         || shared_cfg.show_downloads_pill != self.vm.config.show_downloads_pill
                         || shared_cfg.language != self.vm.config.language;
+                    if shared_cfg.show_clock_idle && !self.vm.config.show_clock_idle {
+                        self.mini_override = None;
+                        self.vm.peek_retracted = false;
+                    }
                     let monitor_changed = shared_cfg.monitor_mode != self.vm.config.monitor_mode;
                     theme_changed = shared_cfg.glass_theme != self.vm.config.glass_theme;
                     peek_changed = shared_cfg.auto_peek != self.vm.config.auto_peek
@@ -2068,6 +2082,28 @@ mod imp {
                                 self.renderer.invalidate_compact();
                                 self.renderer.invalidate_expanded();
                                 self.paint();
+                            }
+                        }
+                    }
+                    BgEvent::PcNotifications(access, items) => {
+                        self.notif_poll_busy = false;
+                        let denied = access == crate::win_notif::PcNotifAccess::Denied;
+                        if self.vm.pc_notif_access_denied != denied {
+                            self.vm.pc_notif_access_denied = denied;
+                            if self.vm.expanded && self.vm.active_tab == Tab::Notifications {
+                                self.renderer.invalidate_expanded();
+                                self.paint();
+                            }
+                        }
+                        if self.vm.config.mirror_pc_notifications {
+                            let suppress_banner = self.hidden_for_fullscreen
+                                || crate::win_system::are_popups_suppressed();
+                            for item in items {
+                                if item.silent_only || suppress_banner {
+                                    self.push_notification(&item.badge, &item.sender, &item.body, "pc");
+                                } else {
+                                    self.show_toast(&item.badge, &item.sender, &item.body);
+                                }
                             }
                         }
                     }
@@ -2545,6 +2581,20 @@ mod imp {
                 return;
             }
 
+            let notif_interval = if self.vm.pc_notif_access_denied { 30 } else { 2 };
+            if self.poll_tick % notif_interval == 0
+                && self.vm.config.mirror_pc_notifications
+                && !self.notif_poll_busy
+            {
+                let tx = self.bg_tx.clone();
+                let hwnd_raw = self.hwnd as usize;
+                if crate::win_notif::request_pc_notifications(move |access, items| {
+                    let _ = tx.send(BgEvent::PcNotifications(access, items));
+                    unsafe { PostMessageW(hwnd_raw as HWND, WM_BG_EVENT, 0, 0) };
+                }) {
+                    self.notif_poll_busy = true;
+                }
+            }
             if self.poll_tick % 2 == 0 {
                 let had_dl = !self.vm.downloads.is_empty();
                 if self.refresh_downloads(true) {
@@ -2623,6 +2673,27 @@ mod imp {
                 }
             }
 
+            // Watchdog: never allow an unpinned expanded popup to stay stuck when cursor leaves
+            let grace_active = self.open_grace_until.is_some_and(|u| now < u);
+            if self.vm.expanded
+                && !self.vm.pinned
+                && !grace_active
+                && !self.dialog_open
+                && self.vm.focused_field.is_none()
+                && self.scrub_drag.is_none()
+                && self.pending_file_drag.is_none()
+                && self.expanded_at.elapsed() >= Duration::from_millis(800)
+                && !self.is_cursor_near_capsule(10.0)
+            {
+                self.tracking_mouse = false;
+                self.vm.hovered_capsule = false;
+                self.vm.pressed_capsule = false;
+                self.vm.hover_pos = None;
+                self.last_hovered_hit = None;
+                self.set_expanded(false);
+                return;
+            }
+
             if need_paint {
                 if self.vm.expanded {
                     self.renderer.invalidate_expanded();
@@ -2639,7 +2710,7 @@ mod imp {
             if raw_dt < 0.0015 {
                 return;
             }
-            let total_dt = raw_dt.clamp(0.0015, 0.025);
+            let total_dt = raw_dt.clamp(0.0015, 0.050);
             self.last_anim = now;
 
             let was_settled = self.is_spring_settled();
@@ -2679,7 +2750,7 @@ mod imp {
                 ((584.0, 42.5), (584.0, 42.5), (584.0, 42.5), (584.0, 42.5))
             };
 
-            let steps = ((total_dt / 0.002).ceil() as usize).clamp(1, 14);
+            let steps = ((total_dt / 0.002).ceil() as usize).clamp(1, 22);
             let sub_dt = total_dt / steps as f32;
             for _ in 0..steps {
                 let aw = (tw - self.vm.cur_w) * kw - self.vel_w * dw;
@@ -2779,8 +2850,11 @@ mod imp {
                 && !recording_voice;
             if animating_theme {
                 self.vm.eq_phase += total_dt * 2.6;
-                // True 1:1 DWM VSync on both compact pill and expanded island (zero artificial FPS cap)
-                eq_due = true;
+                // On 200%+ HiDPI (3K/4K), pace idle theme shimmer to ~30 Hz so DWM layered blits stay silky smooth
+                if self.dpi_scale < 1.75 || now.duration_since(self.last_eq_paint) >= Duration::from_millis(32) {
+                    self.last_eq_paint = now;
+                    eq_due = true;
+                }
             }
 
             let mut shrunk_mini = false;
@@ -2862,8 +2936,17 @@ mod imp {
             } else {
                 CanvasMode::Compact
             };
+            let prev_canvas_mode = self.last_canvas_mode;
             let (log_w, log_h) = IslandRenderer::canvas_size(&self.vm, canvas_mode);
             self.last_canvas_mode = canvas_mode;
+            let win_dpi = unsafe { GetDpiForWindow(self.hwnd) };
+            if win_dpi >= 72 {
+                let actual_scale = (win_dpi as f32 / 96.0).clamp(0.75, 4.0);
+                if (actual_scale - self.dpi_scale).abs() > 0.02 {
+                    self.dpi_scale = actual_scale;
+                    self.renderer.invalidate_all();
+                }
+            }
             let px_w = (((log_w * self.dpi_scale).round() as i32).max(16) + 1) & !1;
             let px_h = ((log_h * self.dpi_scale).round() as i32).max(16);
 
@@ -2937,6 +3020,15 @@ mod imp {
                     x: mon.left + (mon.width() - px_w) / 2,
                     y: mon.top,
                 };
+                if prev_canvas_mode != canvas_mode && self.vm.hover_pos.is_some() {
+                    let mut pt = POINT { x: 0, y: 0 };
+                    if GetCursorPos(&mut pt) != 0 {
+                        self.vm.hover_pos = Some((
+                            (pt.x - dst_pt.x) as f32 / self.dpi_scale,
+                            (pt.y - dst_pt.y) as f32 / self.dpi_scale,
+                        ));
+                    }
+                }
                 let sz = SIZE { cx: px_w, cy: px_h };
                 let src_pt = POINT { x: 0, y: 0 };
                 let blend = BLENDFUNCTION {
@@ -2964,6 +3056,20 @@ mod imp {
             let (cx, cy, cw, ch) = IslandRenderer::capsule_rect(&self.vm, self.last_canvas_mode);
             let pad_b = if self.vm.is_mini_compact() { 2.0 } else { 0.0 };
             lx >= cx && lx <= cx + cw && ly >= cy && ly <= cy + ch + pad_b
+        }
+
+        fn is_cursor_near_capsule(&self, pad: f32) -> bool {
+            let mut pt = POINT { x: 0, y: 0 };
+            let mut rc = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+            unsafe {
+                if GetCursorPos(&mut pt) == 0 || GetWindowRect(self.hwnd, &mut rc) == 0 {
+                    return false;
+                }
+            }
+            let lx = (pt.x - rc.left) as f32 / self.dpi_scale;
+            let ly = (pt.y - rc.top) as f32 / self.dpi_scale;
+            let (cx, cy, cw, ch) = IslandRenderer::capsule_rect(&self.vm, self.last_canvas_mode);
+            lx >= cx - pad && lx <= cx + cw + pad && ly >= cy - pad && ly <= cy + ch + pad
         }
 
         fn sync_lyric_pill_width(&mut self) {
@@ -3605,6 +3711,14 @@ mod imp {
                         "camera" => "ms-settings:privacy-webcam",
                         "privacy" => "ms-settings:privacy-microphone",
                         "notifications" => "ms-settings:notifications",
+                        "notif_access" => "ms-settings:privacy-notifications",
+                        "taskmgr" => "taskmgr.exe",
+                        "control" => "control.exe",
+                        "search" => {
+                            self.set_expanded(false);
+                            let _ = shell_open("shell:::{2559a1f8-21d7-11d4-bdaf-00c04f60b9f0}");
+                            return;
+                        }
                         "explorer" => "explorer.exe",
                         "calculator" => "calc.exe",
                         "notepad" => "notepad.exe",
@@ -3959,11 +4073,32 @@ mod imp {
                     self.renderer.invalidate_compact();
                     self.renderer.invalidate_expanded();
                 }
-                Action::ToggleClockDate => {
-                    self.vm.config.clock_show_date = !self.vm.config.clock_show_date;
+                Action::ToggleClockIdle => {
+                    self.vm.config.show_clock_idle = !self.vm.config.show_clock_idle;
+                    if self.vm.config.show_clock_idle {
+                        self.mini_override = None;
+                        self.vm.peek_retracted = false;
+                    }
                     self.refresh_clock_label();
                     self.save_config();
+                    self.renderer.invalidate_compact();
                     self.ensure_anim_timer(true);
+                }
+                Action::ToggleClockDate => {
+                    self.vm.config.clock_show_date = !self.vm.config.clock_show_date;
+                    if self.vm.config.clock_show_date && !self.vm.config.show_clock_idle {
+                        self.vm.config.show_clock_idle = true;
+                        self.mini_override = None;
+                        self.vm.peek_retracted = false;
+                    }
+                    self.refresh_clock_label();
+                    self.save_config();
+                    self.renderer.invalidate_compact();
+                    self.ensure_anim_timer(true);
+                }
+                Action::ToggleMirrorPcNotifs => {
+                    self.vm.config.mirror_pc_notifications = !self.vm.config.mirror_pc_notifications;
+                    self.save_config();
                 }
                 Action::ToggleDownloadsPill => {
                     self.vm.config.show_downloads_pill = !self.vm.config.show_downloads_pill;
@@ -4013,6 +4148,16 @@ mod imp {
                     };
                     let name = info.asset_name.unwrap_or_else(|| "Luna-Land.exe".into());
                     self.vm.update_status = UpdateStatus::Downloading(0);
+                    if self.vm.expanded && self.vm.active_tab == Tab::Notifications {
+                        self.vm.active_tab = Tab::Settings;
+                        self.vm.scroll_y = 0.0;
+                        self.renderer.invalidate_expanded();
+                        self.show_notice(if en {
+                            "Downloading update…"
+                        } else {
+                            "Mengunduh pembaruan…"
+                        });
+                    }
                     if let Some(ref mut banner) = self.vm.update_banner {
                         banner.downloading = Some(0);
                         self.renderer.invalidate_overlay();
@@ -4319,10 +4464,11 @@ mod imp {
 
         match msg {
             WM_VSYNC_TICK => {
-                host.vsync_pending.store(false, Ordering::Release);
                 if host.anim_running {
                     host.on_anim_tick();
                 }
+                // Clear pending flag AFTER frame completes so 3K/HiDPI frames never flood the message queue
+                host.vsync_pending.store(false, Ordering::Release);
                 return 0;
             }
             WM_MOUSEACTIVATE => {
@@ -4409,6 +4555,7 @@ mod imp {
                 if inside {
                     let newly_hovered = !host.vm.hovered_capsule;
                     host.vm.hovered_capsule = true;
+                    host.open_grace_until = None;
                     host.trim_scheduled = false;
                     unsafe {
                         KillTimer(hwnd, TIMER_COLLAPSE);
@@ -4660,10 +4807,25 @@ mod imp {
                         host.renderer.invalidate_expanded();
                         host.paint_frame();
                     } else {
-                        let max_scroll = if host.vm.active_tab == Tab::Controls && host.vm.control_sub == 3 {
-                            (host.vm.clips.len().saturating_sub(3) as f32 * 30.0).max(0.0)
-                        } else {
-                            600.0
+                        let max_scroll = match host.vm.active_tab {
+                            Tab::Notifications => {
+                                (host.vm.notifications.len() as f32 * 76.0 - 8.0 - 234.0).max(0.0)
+                            }
+                            Tab::Transfer => {
+                                if host.vm.transfer_sub == 0 {
+                                    (host.vm.files.len().saturating_sub(3) as f32 * 38.0).max(0.0)
+                                } else {
+                                    (host.vm.notes.len().saturating_sub(3) as f32 * 30.0).max(0.0)
+                                }
+                            }
+                            Tab::Controls => match host.vm.control_sub {
+                                1 => (host.vm.audio_outputs.len().saturating_sub(3) as f32 * 34.0).max(0.0),
+                                2 => (host.vm.voice_history.len().saturating_sub(3) as f32 * 30.0).max(0.0),
+                                3 => (host.vm.clips.len().saturating_sub(3) as f32 * 30.0).max(0.0),
+                                4 => (host.vm.downloads.len().saturating_sub(3) as f32 * 32.0).max(0.0),
+                                _ => 0.0,
+                            },
+                            _ => 0.0,
                         };
                         host.vm.scroll_y = (host.vm.scroll_y - (delta as f32 / 120.0) * 32.0).clamp(0.0, max_scroll);
                         host.renderer.invalidate_expanded();
@@ -4851,7 +5013,8 @@ mod imp {
                     }
                     TIMER_COLLAPSE => {
                         unsafe { KillTimer(hwnd, TIMER_COLLAPSE) };
-                        if !host.vm.hovered_capsule && !host.vm.pinned && !host.dialog_open && host.vm.focused_field.is_none() {
+                        let grace_active = host.open_grace_until.is_some_and(|u| Instant::now() < u);
+                        if !host.vm.hovered_capsule && !host.vm.pinned && !grace_active && !host.dialog_open && host.vm.focused_field.is_none() {
                             host.set_expanded(false);
                         }
                     }
@@ -4888,7 +5051,7 @@ mod imp {
                         host.set_expanded(false);
                     } else {
                         host.set_expanded(true);
-                        host.vm.pinned = true;
+                        host.open_grace_until = Some(Instant::now() + Duration::from_millis(4500));
                         host.paint();
                     }
                 }
@@ -4931,6 +5094,24 @@ mod imp {
                 return 0;
             }
             WM_FOREGROUND_CHANGED => {
+                let fg = unsafe { GetForegroundWindow() };
+                if fg != hwnd && !fg.is_null() {
+                    if host.keyboard_active || host.vm.focused_field.is_some() {
+                        host.vm.focused_field = None;
+                        host.set_keyboard_active(false);
+                    }
+                    let grace_active = host.open_grace_until.is_some_and(|u| Instant::now() < u);
+                    if host.vm.expanded
+                        && !host.vm.pinned
+                        && !grace_active
+                        && !host.dialog_open
+                        && host.scrub_drag.is_none()
+                        && !host.is_cursor_near_capsule(6.0)
+                    {
+                        host.set_expanded(false);
+                        return 0;
+                    }
+                }
                 host.sync_fullscreen_and_zorder();
                 host.update_peek_state();
                 return 0;
@@ -4949,11 +5130,21 @@ mod imp {
                 return 0;
             }
             WM_ACTIVATE => {
-                if (wparam & 0xFFFF) == 0 && host.keyboard_active {
+                if (wparam & 0xFFFF) == 0 && (host.keyboard_active || host.vm.focused_field.is_some()) {
                     host.vm.focused_field = None;
                     host.set_keyboard_active(false);
                     host.ensure_topmost();
-                    host.paint();
+                    let grace_active = host.open_grace_until.is_some_and(|u| Instant::now() < u);
+                    if host.vm.expanded
+                        && !host.vm.pinned
+                        && !grace_active
+                        && !host.dialog_open
+                        && !host.is_cursor_near_capsule(6.0)
+                    {
+                        unsafe { SetTimer(hwnd, TIMER_COLLAPSE, 160, None) };
+                    } else {
+                        host.paint();
+                    }
                 }
                 return 0;
             }
@@ -5037,7 +5228,7 @@ mod imp {
                     host.set_expanded(false);
                 } else {
                     host.set_expanded(true);
-                    host.vm.pinned = true;
+                    host.open_grace_until = Some(Instant::now() + Duration::from_millis(4500));
                     host.paint();
                 }
                 return 0;

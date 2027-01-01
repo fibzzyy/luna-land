@@ -541,19 +541,28 @@ function renderNotes(scrollBottom) {
   }
 }
 
+let uploadHideTimer = null;
+let refreshInFlight = false;
+
 async function apiJson(path, method = "GET", body) {
-  const opts = { method, cache: "no-store", headers: {} };
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), 4500);
+  const opts = { method, cache: "no-store", headers: {}, signal: ctrl.signal };
   if (body !== undefined) {
     opts.headers["Content-Type"] = "application/json";
     opts.body = JSON.stringify(body);
   }
-  const res = await fetch(path, opts);
-  if (!res.ok) {
-    const err = new Error((await res.text()) || `HTTP ${res.status}`);
-    err.status = res.status;
-    throw err;
+  try {
+    const res = await fetch(path, opts);
+    if (!res.ok) {
+      const err = new Error((await res.text()) || `HTTP ${res.status}`);
+      err.status = res.status;
+      throw err;
+    }
+    return res.status === 204 ? null : res.json();
+  } finally {
+    clearTimeout(timer);
   }
-  return res.status === 204 ? null : res.json();
 }
 
 async function deleteNote(id) {
@@ -624,6 +633,10 @@ function uploadOne(file) {
 async function uploadBatch(fileList) {
   const list = Array.from(fileList || []);
   if (!list.length) return;
+  if (uploadHideTimer) {
+    clearTimeout(uploadHideTimer);
+    uploadHideTimer = null;
+  }
   const uploaded = [];
   try {
     for (const file of list) {
@@ -648,13 +661,16 @@ async function uploadBatch(fileList) {
   } catch (err) {
     showToast(err.message || t("uploadFailed"), 4000);
   } finally {
-    setTimeout(() => {
+    uploadHideTimer = setTimeout(() => {
       $("upload-card").hidden = true;
+      uploadHideTimer = null;
     }, 550);
   }
 }
 
 async function refreshState() {
+  if (refreshInFlight) return;
+  refreshInFlight = true;
   try {
     const data = await apiJson("api/state");
     failCount = 0;
@@ -687,6 +703,8 @@ async function refreshState() {
     }
     failCount += 1;
     setConnectionStatus(failCount >= 3 ? "offline" : "reconnecting");
+  } finally {
+    refreshInFlight = false;
   }
 }
 

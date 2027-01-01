@@ -197,7 +197,7 @@ impl MediaClock {
             return false;
         }
         self.last_timeline_key = timeline_key;
-        if !hold_active || (reported_pos - cur_raw).abs() <= 1.5 {
+        if !hold_active || (fresh && (reported_pos - cur_raw).abs() <= 1.5) {
             self.seek_hold_until = None;
         }
 
@@ -383,18 +383,21 @@ mod imp {
                     .ok()
                     .and_then(|t| Some(t.EndTime().ok()?.Duration > t.StartTime().ok()?.Duration))
                     .unwrap_or(false);
-                let is_cur = current_app
+                let is_exact_cur = current.as_ref() == Some(s);
+                let is_same_app = current_app
                     .as_deref()
                     .zip(s.SourceAppUserModelId().ok().map(|v| v.to_string_lossy()).as_deref())
                     .is_some_and(|(a, b)| a.eq_ignore_ascii_case(b));
                 let mut sc = 0u8;
                 if playing {
-                    sc += 8;
+                    sc += 16;
+                }
+                if is_exact_cur {
+                    sc += 5;
+                } else if is_same_app {
+                    sc += 1;
                 }
                 if has_tl {
-                    sc += 4;
-                }
-                if is_cur {
                     sc += 2;
                 }
                 sc
@@ -693,13 +696,29 @@ mod imp {
                                                     let _ = reader.SetInputStreamOptions(
                                                         InputStreamOptions::ReadAhead,
                                                     );
-                                                    if let Ok(load_op) = reader.LoadAsync(size as u32) {
-                                                        if let Ok(loaded) = load_op.get() {
-                                                            let mut buf = vec![0u8; loaded as usize];
-                                                            if reader.ReadBytes(&mut buf).is_ok() {
-                                                                read_bytes = Some(buf);
-                                                            }
+                                                    let mut buf = Vec::with_capacity(size as usize);
+                                                    let mut remaining = size as u32;
+                                                    while remaining > 0 {
+                                                        let Ok(load_op) = reader.LoadAsync(remaining) else {
+                                                            break;
+                                                        };
+                                                        let Ok(loaded) = load_op.get() else {
+                                                            break;
+                                                        };
+                                                        if loaded == 0 {
+                                                            break;
                                                         }
+                                                        let mut chunk = vec![0u8; loaded as usize];
+                                                        if reader.ReadBytes(&mut chunk).is_err() {
+                                                            buf.clear();
+                                                            break;
+                                                        }
+                                                        buf.extend_from_slice(&chunk);
+                                                        remaining = remaining.saturating_sub(loaded);
+                                                    }
+                                                    let _ = reader.Close();
+                                                    if buf.len() == size as usize {
+                                                        read_bytes = Some(buf);
                                                     }
                                                 }
                                             }
@@ -726,14 +745,17 @@ mod imp {
                                     self.cached_thumb_bytes_hash = bytes_hash;
                                     self.cached_thumb_sig = sig_now;
                                     self.empty_thumb_retry_until = None;
+                                    let same_album = !album.trim().is_empty()
+                                        && !self.prev_track_album.trim().is_empty()
+                                        && album.trim().eq_ignore_ascii_case(self.prev_track_album.trim());
                                     // If we got a genuinely fresh cover different from previous track,
-                                    // shorten verification window (keep 2s in case player swaps placeholder).
+                                    // shorten verification window; if same album matched cleanly, stop re-reading.
                                     if bytes_hash != 0
                                         && bytes_hash != self.prev_track_thumb_hash
                                         && verifying_now
                                     {
                                         self.thumb_verify_until = Some(now_q + std::time::Duration::from_secs(2));
-                                    } else if allow_stale_fallback {
+                                    } else if allow_stale_fallback || same_album {
                                         self.thumb_verify_until = None;
                                     }
                                 }

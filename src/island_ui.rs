@@ -181,8 +181,10 @@ pub enum Action {
     ToggleLanguage,
     ToggleAutoLyrics,
     ToggleLyricKaraoke,
+    ToggleClockIdle,
     ToggleClockDate,
     ToggleDownloadsPill,
+    ToggleMirrorPcNotifs,
     ToggleAutoPeek,
     ToggleAutoStart,
     ToggleHudOsd,
@@ -342,6 +344,7 @@ pub struct IslandViewModel {
     pub update_banner: Option<UpdateBannerState>,
     pub notifications: Vec<NotificationEntry>,
     pub unread_notifications: usize,
+    pub pc_notif_access_denied: bool,
     pub hud: Option<HudKind>,
     pub agent_activity: Option<AgentActivity>,
     pub notice: Option<String>,
@@ -444,7 +447,19 @@ impl IslandViewModel {
             config.clock_show_date,
             config.is_en(),
         );
-        let init_idle_w = if config.clock_show_date { IDLE_DATE_W } else { IDLE_W };
+        let (init_idle_w, init_idle_h) = if config.show_sys_pill {
+            if config.show_clock_idle {
+                (256.0, 34.0)
+            } else {
+                (208.0, 34.0)
+            }
+        } else if !config.show_clock_idle {
+            (86.0, 26.0)
+        } else if config.clock_show_date {
+            (IDLE_DATE_W, IDLE_H)
+        } else {
+            (IDLE_W, IDLE_H)
+        };
         Self {
             config,
             active_tab: Tab::Music,
@@ -455,8 +470,8 @@ impl IslandViewModel {
             hover_pos: None,
             scroll_y: 0.0,
             cur_w: init_idle_w,
-            cur_h: IDLE_H,
-            cur_r: 17.0,
+            cur_h: init_idle_h,
+            cur_r: init_idle_h * 0.5,
             cur_y,
             peek_retracted: false,
             content_alpha: 0.0,
@@ -466,6 +481,7 @@ impl IslandViewModel {
             update_banner: None,
             notifications: Vec::new(),
             unread_notifications: 0,
+            pc_notif_access_denied: false,
             hud: None,
             agent_activity: None,
             notice: None,
@@ -654,10 +670,16 @@ impl IslandViewModel {
             Tab::Notifications => (492.0, 326.0, 36.0),
             Tab::Focus => (408.0, 198.0, 42.0),
             Tab::Capture => (442.0, 198.0, 42.0),
-            Tab::Controls => (496.0, 260.0, 38.0),
+            Tab::Controls => {
+                if self.control_sub == 0 {
+                    (496.0, 294.0, 38.0)
+                } else {
+                    (496.0, 260.0, 38.0)
+                }
+            }
             Tab::Ai => (500.0, 326.0, 36.0),
             Tab::Transfer => (498.0, 266.0, 36.0),
-            Tab::Settings => (498.0, 304.0, 36.0),
+            Tab::Settings => (498.0, 340.0, 36.0),
         }
     }
 
@@ -753,7 +775,13 @@ impl IslandViewModel {
         {
             (ACTIVE_W, ACTIVE_H)
         } else if self.config.show_sys_pill {
-            (218.0, 34.0)
+            if self.config.show_clock_idle {
+                (256.0, 34.0)
+            } else {
+                (208.0, 34.0)
+            }
+        } else if !self.config.show_clock_idle {
+            (86.0, 26.0)
         } else if self.config.clock_show_date {
             (IDLE_DATE_W, IDLE_H)
         } else {
@@ -936,7 +964,7 @@ pub const ACTIVE_H: f32 = 36.0;
 pub const TOAST_W: f32 = 388.0;
 pub const TOAST_H: f32 = 80.0;
 pub const EXPANDED_W: f32 = 536.0;
-pub const EXPANDED_H: f32 = 570.0;
+pub const EXPANDED_H: f32 = 368.0;
 pub const SHADOW_PAD_X: f32 = 28.0;
 pub const SHADOW_PAD_BOTTOM: f32 = 34.0;
 pub const FIXED_CANVAS_W: f32 = EXPANDED_W + SHADOW_PAD_X * 2.0 + 40.0;
@@ -1492,7 +1520,7 @@ impl IslandRenderer {
                         );
                     }
                 }
-                if vm.expanded && morph > 0.80 {
+                if vm.expanded && morph > 0.55 {
                     for h in &self.expanded_hits {
                         hits.push(HitTarget { x: h.x + cx, y: h.y + cy, w: h.w, h: h.h, action: h.action.clone() });
                     }
@@ -1598,9 +1626,9 @@ impl IslandRenderer {
         w: f32,
         h: f32,
     ) {
-        if h <= 16.0 {
-            let bar_w = 22.0;
-            let bar_h = 2.4;
+        if h <= 16.0 || !vm.config.show_clock_idle {
+            let bar_w = if h <= 16.0 { 22.0 } else { 28.0 };
+            let bar_h = if h <= 16.0 { 2.4 } else { 3.0 };
             let bar_col = if vm.hovered_capsule {
                 (255, 255, 255, 224)
             } else {
@@ -2241,9 +2269,20 @@ impl IslandRenderer {
                 let txt = if vm.config.is_en() { "Microphone Muted" } else { "Mikrofon Dibisukan" };
                 self.draw_text_tracked(pm, s, txt, x + 30.0, cy, w - 50.0, 12.5, FontWeight::Medium, -0.012, C_PURE_WHITE, Align::Center);
             }
-        } else if vm.config.show_sys_pill && !mini {
-            let txt = format!("CPU {}%  ·  RAM {}%", vm.sys.cpu_pct, vm.sys.ram_pct);
-            self.draw_text_tracked(pm, s, &txt, x + 14.0, cy, w - 28.0, 11.8, FontWeight::Medium, 0.0, C_PURE_WHITE, Align::Center);
+        } else if vm.config.show_sys_pill {
+            if mini {
+                let bar_w = 22.0;
+                let bar_h = 2.4;
+                let bar_col = if vm.hovered_capsule { (255, 255, 255, 224) } else { (255, 255, 255, 118) };
+                self.fill_rounded(pm, s, x + (w - bar_w) * 0.5, y + (h - bar_h) * 0.5, bar_w, bar_h, bar_h * 0.5, bar_col);
+            } else if vm.config.show_clock_idle {
+                let short_clk = vm.clock_text.split('·').next_back().unwrap_or(&vm.clock_text).trim();
+                let txt = format!("{short_clk}  ·  CPU {}%  ·  RAM {}%", vm.sys.cpu_pct, vm.sys.ram_pct);
+                self.draw_text_tracked(pm, s, &txt, x + 12.0, cy, w - 24.0, 11.6, FontWeight::Medium, -0.008, C_PURE_WHITE, Align::Center);
+            } else {
+                let txt = format!("CPU {}%  ·  RAM {}%", vm.sys.cpu_pct, vm.sys.ram_pct);
+                self.draw_text_tracked(pm, s, &txt, x + 14.0, cy, w - 28.0, 11.8, FontWeight::Medium, 0.0, C_PURE_WHITE, Align::Center);
+            }
         }
     }
 
@@ -2906,6 +2945,8 @@ impl IslandRenderer {
 
             let mut rx = ix + iw;
             rx -= 24.0;
+            self.draw_ghost_icon_btn(pm, s, rx, iy, 24.0, "up", 10.5, false, Some((255, 255, 255, 112)), Action::Collapse, hits);
+            rx -= 26.0;
             self.draw_ghost_icon_btn(pm, s, rx, iy, 24.0, "pin", 11.0, vm.pinned, Some((255, 255, 255, 96)), Action::TogglePin, hits);
             rx -= 26.0;
             self.draw_ghost_icon_btn(pm, s, rx, iy, 24.0, "external", 11.0, false, Some((255, 255, 255, 96)), Action::OpenWebApp, hits);
@@ -2929,7 +2970,8 @@ impl IslandRenderer {
 
         if let Some(msg) = &vm.notice {
             let max_bw = (w - 36.0).max(160.0);
-            let bw = (msg.len() as f32 * 6.2 + 24.0).clamp(160.0, max_bw);
+            let measured = self.measure_text_w(msg, 11.0 * s, FontWeight::Medium, 0.0) / s + 28.0;
+            let bw = measured.clamp(160.0, max_bw);
             let bx = x + (w - bw) * 0.5;
             let by = y + h - 38.0;
             self.fill_rounded(pm, s, bx, by, bw, 26.0, 13.0, (28, 28, 32, 248));
@@ -3021,6 +3063,32 @@ impl IslandRenderer {
             self.draw_text_tracked(pm, s, &cnt, bx, y + 13.0, bw, 10.6, FontWeight::Bold, 0.0, C_SECONDARY, Align::Center);
         }
 
+        let pc_lbl = match (vm.config.mirror_pc_notifications, en) {
+            (true, true) => "PC Apps: On",
+            (false, true) => "PC Apps: Off",
+            (true, false) => "App PC: Aktif",
+            (false, false) => "App PC: Mati",
+        };
+        let clear_off = if !vm.notifications.is_empty() {
+            if en { 70.0 } else { 84.0 }
+        } else {
+            0.0
+        };
+        self.draw_pill_btn(
+            pm,
+            s,
+            vm,
+            x + w - clear_off - 108.0,
+            y + 1.0,
+            108.0,
+            24.0,
+            pc_lbl,
+            vm.config.mirror_pc_notifications,
+            false,
+            Action::ToggleMirrorPcNotifs,
+            hits,
+        );
+
         if !vm.notifications.is_empty() {
             let cw = if en { 64.0 } else { 78.0 };
             self.draw_pill_btn(
@@ -3045,15 +3113,15 @@ impl IslandRenderer {
         if vm.notifications.is_empty() {
             self.fill_rounded(pm, s, x, list_y + 8.0, w, list_h - 14.0, 18.0, C_SURFACE);
             let cx = x + w * 0.5;
-            let cy = list_y + list_h * 0.42;
+            let cy = list_y + list_h * 0.40;
             self.fill_circle(pm, s, cx, cy, 20.0, (255, 255, 255, 16));
             self.draw_icon(pm, s, "bell", cx, cy, 16.0, C_SECONDARY);
             self.draw_text_tracked(
                 pm,
                 s,
-                if en { "All caught up" } else { "Belum ada notifikasi" },
+                if en { "All caught up" } else { "Belum ada notifikasi baru" },
                 x + 20.0,
-                cy + 36.0,
+                cy + 34.0,
                 w - 40.0,
                 13.2,
                 FontWeight::Bold,
@@ -3061,19 +3129,46 @@ impl IslandRenderer {
                 C_WHITE,
                 Align::Center,
             );
+            let sub_msg = if vm.pc_notif_access_denied && vm.config.mirror_pc_notifications {
+                if en {
+                    "Enable Windows notification access to mirror Discord, WhatsApp & PC apps."
+                } else {
+                    "Aktifkan izin notifikasi Windows agar Discord, WhatsApp & app PC muncul."
+                }
+            } else if en {
+                "Discord, WhatsApp, PC apps, phone files & AI Agent alerts appear here."
+            } else {
+                "Notif Discord, WhatsApp, aplikasi PC, file HP & AI Agent tampil di sini."
+            };
             self.draw_text_tracked(
                 pm,
                 s,
-                if en { "Phone files, notes, downloads, and AI Agent alerts appear here." } else { "File dari HP, pesan, unduhan selesai, dan notif AI Agent tampil di sini." },
+                sub_msg,
                 x + 24.0,
-                cy + 56.0,
+                cy + 54.0,
                 w - 48.0,
-                11.2,
+                11.1,
                 FontWeight::Regular,
                 0.0,
                 C_MUTED,
                 Align::Center,
             );
+            if vm.pc_notif_access_denied && vm.config.mirror_pc_notifications {
+                self.draw_pill_btn(
+                    pm,
+                    s,
+                    vm,
+                    cx - 78.0,
+                    cy + 72.0,
+                    156.0,
+                    26.0,
+                    if en { "Allow in Windows" } else { "Buka Izin Windows" },
+                    true,
+                    false,
+                    Action::WinShortcut("notif_access"),
+                    hits,
+                );
+            }
             return;
         }
 
@@ -3671,12 +3766,13 @@ impl IslandRenderer {
         self.draw_text_tracked(pm, s, &artist, tx, art_y + 36.0 + tr_dy * 0.85, artist_w, 13.0, FontWeight::Regular, -0.008, (255, 255, 255, artist_a), Align::Left);
 
         if vm.media.available {
-            self.draw_waveform(pm, s, ix + iw - 23.0, art_y + 16.0, vm.eq_phase, vm.media.playing, accent);
+            self.draw_waveform(pm, s, ix + iw - 23.0, art_y + 12.0, vm.eq_phase, vm.media.playing, accent);
         }
+        self.draw_ghost_icon_btn(pm, s, ix + iw - 24.0, art_y + 30.0, 22.0, "up", 9.5, false, Some((255, 255, 255, 92)), Action::Collapse, hits);
         if has_ver_btn {
             let vw = 36.0;
-            let chip_r = ix + iw - vw;
-            let chip_y = art_y + 29.0;
+            let chip_r = ix + iw - 28.0 - vw;
+            let chip_y = art_y + 31.0;
             let v_lbl = format!("{}/{}", vm.lyric_candidate_idx + 1, vm.lyric_candidates.len());
             let v_hov = hit_check(self.local_hover, chip_r, chip_y, vw, 20.0);
             self.fill_rounded(pm, s, chip_r, chip_y, vw, 20.0, 10.0, if v_hov { C_SURFACE_HOVER } else { C_SURFACE });
@@ -4313,6 +4409,23 @@ impl IslandRenderer {
                     Align::Left,
                 );
                 hits.push(HitTarget { x: bx, y: by, w: bw, h: bh, action: Action::PowerAction(key) });
+            }
+
+            let util_y = by + bh + 8.0;
+            let uw = (w - gap * 2.0) / 3.0;
+            let uh = 30.0;
+            let quick_tools: [(&'static str, &str, &str); 3] = [
+                ("taskmgr", "controls", "Task Manager"),
+                ("control", "settings", "Control Panel"),
+                ("search", "spark", if en { "Search App" } else { "Cari Aplikasi" }),
+            ];
+            for (i, (key, icon, lbl)) in quick_tools.into_iter().enumerate() {
+                let ux = x + (i as f32) * (uw + gap);
+                let hov = hit_check(self.local_hover, ux, util_y, uw, uh);
+                self.fill_rounded(pm, s, ux, util_y, uw, uh, 10.0, if hov { C_SURFACE_HOVER } else { C_SURFACE_SOFT });
+                self.draw_icon(pm, s, icon, ux + 18.0, util_y + uh * 0.5, 11.5, C_SECONDARY);
+                self.draw_text_tracked(pm, s, lbl, ux + 30.0, util_y + uh * 0.5, uw - 36.0, 11.4, FontWeight::Medium, -0.01, C_WHITE, Align::Left);
+                hits.push(HitTarget { x: ux, y: util_y, w: uw, h: uh, action: Action::WinShortcut(key) });
             }
         } else if vm.control_sub == 1 {
             let list_h = body_h - 34.0;
@@ -5333,6 +5446,24 @@ impl IslandRenderer {
             c2_x, r3_cy, col_w - 56.0, lbl_sz, FontWeight::Medium, -0.01, C_WHITE, Align::Left,
         );
         self.draw_apple_switch_lg(pm, s, c2_sw, r3_cy - 12.0, !vm.config.silent, Action::ToggleSilent, hits);
+
+        ry += 36.0;
+        self.fill_rect(pm, s, x + 4.0, ry - 1.0, w - 8.0, 1.0, C_HAIRLINE);
+
+        let r3a_cy = ry + 18.0;
+        self.draw_text_tracked(
+            pm, s,
+            if en { "Idle Clock" } else { "Jam saat Idle" },
+            c1_x, r3a_cy, col_w - 56.0, lbl_sz, FontWeight::Medium, -0.01, C_WHITE, Align::Left,
+        );
+        self.draw_apple_switch_lg(pm, s, c1_sw, r3a_cy - 12.0, vm.config.show_clock_idle, Action::ToggleClockIdle, hits);
+
+        self.draw_text_tracked(
+            pm, s,
+            if en { "PC App Alerts" } else { "Notif App PC" },
+            c2_x, r3a_cy, col_w - 56.0, lbl_sz, FontWeight::Medium, -0.01, C_WHITE, Align::Left,
+        );
+        self.draw_apple_switch_lg(pm, s, c2_sw, r3a_cy - 12.0, vm.config.mirror_pc_notifications, Action::ToggleMirrorPcNotifs, hits);
 
         ry += 36.0;
         self.fill_rect(pm, s, x + 4.0, ry - 1.0, w - 8.0, 1.0, C_HAIRLINE);
@@ -7941,5 +8072,37 @@ mod tests {
         }
         assert!(!vm.is_accent_transitioning());
         assert_eq!(vm.ambient_accent_cur, cyan_target);
+    }
+
+    #[test]
+    fn hidpi_3k_200pct_and_250pct_render_and_hits_aligned() {
+        let mut renderer = IslandRenderer::new();
+        let mut hits = Vec::new();
+        for dpi in [2.0f32, 2.5f32] {
+            let mut vm = IslandViewModel::new(UiConfig::default());
+            vm.expanded = true;
+            vm.active_tab = Tab::Settings;
+            let (ew, eh, er) = vm.expanded_size();
+            vm.cur_w = ew;
+            vm.cur_h = eh;
+            vm.cur_r = er;
+            let (lw, lh) = IslandRenderer::canvas_size(&vm, CanvasMode::Full);
+            assert!(lh <= 440.0, "CanvasMode::Full height must stay compact for 3K/HiDPI: {lh}");
+            let fb_w = (((lw * dpi).round() as u32).max(16) + 1) & !1;
+            let fb_h = ((lh * dpi).round() as u32).max(16);
+            let mut buf = vec![0u8; (fb_w * fb_h * 4) as usize];
+            renderer.invalidate_all();
+            renderer.reset_dirty_rect();
+            renderer.compose_apple_frame_bgra(&vm, dpi, CanvasMode::Full, &mut buf, fb_w, fb_h, &mut hits);
+            assert!(hits.len() >= 10, "expanded Settings tab at {dpi}x DPI must expose clickable hits");
+            let (cx, cy, cw, ch) = IslandRenderer::capsule_rect(&vm, CanvasMode::Full);
+            for h in &hits {
+                assert!(
+                    h.x >= cx - 2.0 && h.x + h.w <= cx + cw + 2.0 && h.y >= cy - 2.0 && h.y + h.h <= cy + ch + 2.0,
+                    "hit {:?} out of capsule bounds at {dpi}x DPI",
+                    h.action
+                );
+            }
+        }
     }
 }

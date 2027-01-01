@@ -40,7 +40,7 @@ Most Dynamic Island apps on Windows wrap Electron, WebView2, or WPF and sit arou
 
 | Implementation | Idle Private RAM | Idle Working Set | Installer Size | Processes |
 | --- | ---: | ---: | ---: | ---: |
-| Luna Land v0.5.0 (Rust + Win32) | < 5.0 MB | ~1.1 MB | ~1.45 MB | 1 |
+| Luna Land v0.5.1 (Rust + Win32) | < 5.0 MB | ~1.1 MB | ~1.45 MB | 1 |
 | Typical WPF or WinUI 3 islands | 45 to 110 MB | 60 to 140 MB | 15 to 80 MB | 1 to 2 |
 | Typical Electron or WebView2 islands | 150 to 320 MB | 180 to 350 MB | 80 to 160 MB | 4 to 7 |
 
@@ -48,7 +48,7 @@ Most Dynamic Island apps on Windows wrap Electron, WebView2, or WPF and sit arou
 
 ### Fluid island, 4 signature themes, and smart idle clock
 
-The pill animates on a DWM VSync loop with 4 atmospheric zero-overhead themes (`Obsidian`, album-aura `Ambient`, deep `Midnight`, and soft `Aurora`; 0 KB extra RAM, 0% idle CPU, 144 Hz smooth). It automatically hides when you play a fullscreen game or watch fullscreen video (while Pomodoro focus timers keep running in the background). Double-clicking the pill switches it into a slim ultra-mini lip at the top edge so browser tabs stay easy to click. The idle clock supports an optional compact date display and ignores stale or abandoned browser `.crdownload`/`.part` files.
+The pill animates on a DWM VSync loop with 4 atmospheric zero-overhead themes (`Obsidian`, album-aura `Ambient`, deep `Midnight`, and soft `Aurora`; 0 KB extra RAM, 0% idle CPU, 144 Hz smooth). It automatically hides when you play a fullscreen game or watch fullscreen video (while Pomodoro focus timers keep running in the background). Double-clicking the pill switches it into a slim ultra-mini lip at the top edge so browser tabs stay easy to click. The idle clock can be toggled on or off (or combined with live CPU & RAM metrics), supports an optional compact date display, and ignores stale or abandoned browser `.crdownload`/`.part` files.
 
 ### Built-in BYOK AI Chatbot (`Alt+Shift+A`)
 
@@ -62,9 +62,9 @@ Inside `Controls -> File`, convert and compress files 100% offline with crisp ve
 
 Media controls hook straight into Windows SMTC events (Spotify, YouTube in Chrome or Edge, Apple Music, and local players) with an anti-timewarp playhead clock and a clickable/draggable **interactive music scrubber** with live time preview. Synced lyrics prioritize **NetEase YRC millisecond word-by-word karaoke timestamps** alongside LRCLIB consensus matching, multi-version switching (`1/N`), persistent per-song timing offsets, a `Baris | Karaoke` style toggle, optional real-time translation (`ID`/`EN`), smooth cover & color crossfades on track switch, and native Windows GDI font fallback for Mandarin, Japanese, Korean, Thai, Arabic, and Cyrillic text.
 
-### Notifications tab and in-app update reminders
+### PC app notifications and in-app update reminders
 
-The built-in Notifications tab (bell icon with a blue unread dot) keeps recent phone transfers, incoming notes, AI agent alerts, and release update reminders in one scrollable feed inside the island. When a new GitHub Release ships, Luna Land alerts you across the island banner (with changelog preview and 24-hour snooze), Notifications tab, tray menu, and Desktop App.
+Luna Land mirrors incoming Windows toast notifications (Discord, WhatsApp, Telegram, browsers, and desktop apps) straight into the Dynamic Island and the built-in Notifications tab (bell icon with a blue unread dot) alongside phone transfers, incoming notes, AI agent alerts, and release update reminders. When a new GitHub Release ships, Luna Land alerts you across the island banner (with changelog preview and 24-hour snooze), Notifications tab, tray menu, and Desktop App.
 
 ### Offline phone transfer
 
@@ -80,7 +80,7 @@ Switch between Speakers, Bluetooth TWS/Headsets, and Monitor HDMI audio in 1 cli
 
 ### System HUD and quick tools
 
-Volume, brightness, charger status, and active browser downloads show inside the island instead of the stock Windows overlay. Expanding the controls tab gives you live CPU and RAM gauges, a quick ping test, mic mute, and power shortcuts.
+Volume, brightness, charger status, and active browser downloads show inside the island instead of the stock Windows overlay. Expanding the controls tab gives you live CPU and RAM gauges, a quick ping test, mic mute, power shortcuts, and 1-click access to Task Manager, Control Panel, and Windows App Search.
 
 ### AI agent bridge (MCP v2, 11 tools)
 
